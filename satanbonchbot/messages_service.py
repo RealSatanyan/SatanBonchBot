@@ -198,12 +198,9 @@ async def check_new_messages_for_user(user_id: int) -> int:
     if not db.get_notify_messages_enabled(user_id):
         return 0
 
-    message_api = await lk_messages.get_message_api(user_id)
-    if not message_api:
-        return 0
-
-    first_page = await message_api.get_messages_page(1)
-    messages = first_page.get('messages', [])
+    # fresh_call: мёртвая сессия — один повторный вход и повтор; None — клиента нет.
+    first_page = await lk_messages.fresh_call(user_id, lambda api: api.get_messages_page(1))
+    messages = (first_page or {}).get('messages', [])
     if not messages:
         return 0
 

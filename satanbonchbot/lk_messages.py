@@ -5,20 +5,24 @@
 сообщения в ЛК. Методы `get_messages_page`/`get_message` остаются на
 `DebuggableBonchAPI` — это методы самого клиента.
 
-Направление зависимостей: lk_messages -> lk_client (вниз по слою L3).
-lk_client домен сообщений НЕ импортирует — цикла нет. `apis` и `_lk_fetch`
-берутся модуль-квалифицированно (`lk_client.apis` мутируется на месте).
+Направление зависимостей: lk_messages -> lk_client (вниз по слою L3) и
+lesson_controller (relogin подменяет клиент в контроллере автоотметки).
+Ни тот, ни другой домен сообщений НЕ импортирует — цикла нет. `apis` и
+`_lk_fetch` берутся модуль-квалифицированно (`lk_client.apis` мутируется
+на месте).
 """
 
 import logging
 import os
 import re
+import time as time_module
 from typing import Optional
 
 import aiohttp
 import aiofiles
 
 from satanbonchbot import db
+from satanbonchbot import lesson_controller
 from satanbonchbot import lk_client
 from satanbonchbot import parsers
 from satanbonchbot.config import  BROWSER_HEADERS
@@ -27,7 +31,10 @@ from satanbonchbot.lk_client import  DebuggableBonchAPI
 
 __all__ = [
     "LK_MAX_FILE_SIZE_MB",
+    "RELOGIN_BACKOFF_SEC",
     "get_message_api",
+    "relogin",
+    "fresh_call",
     "lk_search_recipients",
     "lk_upload_file",
     "lk_send_message",
@@ -71,6 +78,63 @@ async def get_message_api(user_id: int) -> Optional[DebuggableBonchAPI]:
             return None
 
     return existing_api
+
+
+# После неудачного повторного входа следующий — не раньше чем через 6 ч:
+# login() отдаёт False и на неверный пароль, и на сбой сети, поэтому это
+# пауза, а не удаление пользователя. {user_id: time_module.monotonic() неудачи}.
+RELOGIN_BACKOFF_SEC = 6 * 3600
+_relogin_failed_at: dict[int, float] = {}
+
+
+async def relogin(user_id: int) -> Optional[DebuggableBonchAPI]:
+    """
+    Заново входит в ЛК НОВЫМ клиентом, когда сессия мертва (SessionExpired).
+
+    Удачно — подменяет клиент в lk_client.apis и в контроллере автоотметки
+    (если он есть) и возвращает его. Неудачно — None и бэкофф
+    RELOGIN_BACKOFF_SEC; пока он идёт, сразу None.
+    """
+    failed_at = _relogin_failed_at.get(user_id)
+    if failed_at is not None and time_module.monotonic() - failed_at < RELOGIN_BACKOFF_SEC:
+        return None
+    db.cursor.execute('SELECT email, password FROM users WHERE user_id = ?', (user_id,))
+    result = db.cursor.fetchone()
+    if not result:
+        return None
+    email, password = result
+    api = lk_client.DebuggableBonchAPI()
+    if not await api.login(email, decrypt_password(password)):
+        _relogin_failed_at[user_id] = time_module.monotonic()
+        logging.warning("Повторный вход в ЛК для %s не удался — следующая попытка через %s ч",
+                        user_id, RELOGIN_BACKOFF_SEC // 3600)
+        return None
+    lk_client.apis[user_id] = api
+    controller = lesson_controller.controllers.get(user_id)
+    if controller is not None:
+        controller.api = api
+    logging.info("Сессия ЛК пользователя %s была мертва — вошёл заново", user_id)
+    return api
+
+
+async def fresh_call(user_id: int, call):
+    """
+    Возвращает await call(api) на клиенте ЛК пользователя (get_message_api).
+
+    get_message_api верит любым непустым кукам, а мёртвую сессию видно только
+    по ответу ЛК — на SessionExpired один раз входим заново (relogin) и
+    повторяем. None — клиента нет: не авторизован или повторный вход не удался.
+    """
+    api = await get_message_api(user_id)
+    if api is None:
+        return None
+    try:
+        return await call(api)
+    except lk_client.SessionExpired:
+        api = await relogin(user_id)
+        if api is None:
+            return None
+        return await call(api)
 
 
 async def lk_search_recipients(message_api: DebuggableBonchAPI, query: str):

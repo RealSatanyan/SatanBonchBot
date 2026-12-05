@@ -381,6 +381,51 @@ def test_get_messages_page_returns_empty_on_network_error(monkeypatch):
     assert asyncio.run(scenario()) == {'messages': [], 'total_pages': 1}
 
 
+def test_get_messages_page_raises_session_expired_on_login_no_stub(monkeypatch):
+    """Регрессия: без живой сессии message.php отдаёт короткий <script> с
+    редиректом на index.php?login=no. Раньше он разбирался как пустой ящик —
+    опрос неделями молча рапортовал «новых нет» вместо повторного входа."""
+    stub = '<script>window.location.href="https://lk.sut.ru/index.php?login=no";</script>'
+    _patch_session(monkeypatch, type("_StubSession", (_FakeMessageSession,), {"page_text": stub}))
+
+    async def scenario():
+        api = lk_client.DebuggableBonchAPI()
+        return await api.get_messages_page(1)
+
+    with pytest.raises(lk_client.SessionExpired, match="Session expired"):
+        asyncio.run(scenario())
+
+
+def test_get_message_raises_session_expired_on_err_msg(monkeypatch):
+    """sendto2.php без живой сессии отдаёт ERR_MSG вместо JSON — раньше это
+    открывалось как пустое письмо «Без названия»."""
+    _patch_session(monkeypatch, type(
+        "_ErrSession", (_FakeMessageSession,),
+        {"post_text": "У Вас нет прав доступа. Или необходимо перезагрузить приложение.."},
+    ))
+
+    async def scenario():
+        api = lk_client.DebuggableBonchAPI()
+        return await api.get_message("123")
+
+    with pytest.raises(lk_client.SessionExpired, match="Session expired"):
+        asyncio.run(scenario())
+
+
+def test_get_message_json_with_login_no_link_is_live_session(monkeypatch):
+    """JSON письма — признак живой сессии, даже если в тексте ссылка с login=no."""
+    _patch_session(monkeypatch, type(
+        "_JsonSession", (_FakeMessageSession,),
+        {"post_text": '{"name": "Тема", "annotation": "вход: lk.sut.ru/cabinet/?login=no"}'},
+    ))
+
+    async def scenario():
+        api = lk_client.DebuggableBonchAPI()
+        return await api.get_message("123")
+
+    assert asyncio.run(scenario())["name"] == "Тема"
+
+
 def test_get_message_parses_json_and_unescapes_html(monkeypatch):
     cls = type(
         "_JsonMessageSession", (_FakeMessageSession,),

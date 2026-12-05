@@ -20,7 +20,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InlineKeyboardBut
 
 from satanbonchbot.keyboards import  login_prompt_kb
 from satanbonchbot.db import  is_registered
-from satanbonchbot.lk_messages import  get_message_api
+from satanbonchbot.lk_messages import  fresh_call
 from satanbonchbot import messages_service
 from satanbonchbot.messages_service import  (
     MESSAGES_CACHE_TTL_SEC,
@@ -30,6 +30,11 @@ from satanbonchbot.messages_service import  (
 )
 
 router = Router()
+
+
+async def _api_and_first_page(api):
+    """Первая страница входящих вместе с клиентом, которым она загружена."""
+    return api, await api.get_messages_page(1)
 
 
 @router.message(Command("messages"))
@@ -50,17 +55,16 @@ async def cmd_messages(message: types.Message, uid: int = None):
             await show_message_list(user_id, message.chat.id, 0)
             return
 
-        # Получаем API для работы с сообщениями
-        message_api = await get_message_api(user_id)
-        if not message_api:
-            await message.answer("❌ Не удалось авторизоваться. Пожалуйста, выполните /login для авторизации.")
-            return
-
         # Ленивая загрузка: тянем только первую страницу (~20 свежих сообщений),
         # остальные подгружаются по мере листания. Так /messages открывается за
-        # пару секунд вместо ~10 на все 35 страниц.
+        # пару секунд вместо ~10 на все 35 страниц. fresh_call: мёртвая сессия —
+        # один повторный вход и повтор; None — авторизоваться не удалось.
         status_msg = await message.answer("⏳ Загружаю сообщения...")
-        first_page = await message_api.get_messages_page(1)
+        loaded = await fresh_call(user_id, _api_and_first_page)
+        if loaded is None:
+            await status_msg.edit_text("❌ Не удалось авторизоваться. Пожалуйста, выполните /login для авторизации.")
+            return
+        message_api, first_page = loaded
         messages = first_page['messages']
 
         if not messages:
@@ -71,7 +75,7 @@ async def cmd_messages(message: types.Message, uid: int = None):
                 await status_msg.edit_text("📭 У вас нет входящих сообщений.\n\n💡 Если сообщения должны быть, проверьте авторизацию через /login")
             return
 
-        # Сохраняем состояние для навигации (включая api для подгрузки страниц)
+        # Сохраняем состояние для навигации
         messages_service.message_states[user_id] = _build_message_state(message_api, first_page)
 
         try:
@@ -116,11 +120,11 @@ async def handle_message_callback(callback_query: CallbackQuery):
             # Дошли до конца загруженного — лениво подгружаем следующую страницу.
             if index >= len(state['messages']) and state.get('loaded_pages', 1) < state.get('total_pages', 1):
                 next_page = state.get('loaded_pages', 1) + 1
-                page_data = await state['api'].get_messages_page(next_page)
+                page_data = await fresh_call(user_id, lambda api: api.get_messages_page(next_page))
                 # Только если реально что-то пришло: сбой/пустой ответ не
                 # должен помечать страницу как «загруженную» — иначе она
                 # молча теряется навсегда, вместо ретрая при следующем клике.
-                if page_data.get('messages'):
+                if page_data and page_data.get('messages'):
                     state['messages'].extend(page_data['messages'])
                     state['loaded_pages'] = next_page
             if index < len(state['messages']):
@@ -136,12 +140,10 @@ async def handle_message_callback(callback_query: CallbackQuery):
             message_id = data.split("_")[-1]
             await callback_query.answer("⏳ Загружаю сообщение...")
 
-            message_api = await get_message_api(user_id)
-            if not message_api:
+            message_data = await fresh_call(user_id, lambda api: api.get_message(message_id))
+            if message_data is None:
                 await callback_query.message.answer("❌ Ошибка авторизации")
                 return
-
-            message_data = await message_api.get_message(message_id)
 
             if not message_data:
                 await callback_query.message.answer("❌ Не удалось загрузить сообщение")
@@ -206,12 +208,11 @@ async def handle_message_callback(callback_query: CallbackQuery):
             # Обновление списка сообщений — заново тянем первую страницу.
             await callback_query.answer("🔄 Обновляю список...")
 
-            message_api = await get_message_api(user_id)
-            if not message_api:
+            loaded = await fresh_call(user_id, _api_and_first_page)
+            if loaded is None:
                 await callback_query.message.answer("❌ Ошибка авторизации")
                 return
-
-            first_page = await message_api.get_messages_page(1)
+            message_api, first_page = loaded
             if not first_page['messages']:
                 await callback_query.message.answer("📭 У вас нет входящих сообщений.")
                 await callback_query.message.delete()

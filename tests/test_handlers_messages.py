@@ -3,10 +3,13 @@
 Flow «✏️ Написать» с вложением файла (B.2), чтение входящих (C.2 №1–2),
 парсинг аргументов /send_lk (C.2 №3). Сеть замокана: get_message_api /
 lk_upload_file / lk_send_message / lk_search_recipients подменяются фейками.
+Входящие ходят в ЛК через lk_messages.fresh_call, а тот берёт клиент из
+lk_messages.get_message_api — его и подменяем для хэндлеров входящих.
 """
 import asyncio
 from types import SimpleNamespace
 
+from satanbonchbot import lk_messages
 from satanbonchbot.handlers.messages import compose as messages_mod
 from satanbonchbot.handlers.messages import inbox as inbox_mod
 from satanbonchbot.handlers.messages.compose import  (
@@ -230,7 +233,7 @@ def test_cmd_messages_warm_cache_skips_lk_request(monkeypatch, reset_message_sta
         return None
 
     monkeypatch.setattr(inbox_mod, "show_message_list", fake_show)
-    monkeypatch.setattr(inbox_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     messages_service.message_states[1] = _build_message_state(
         object(), {"messages": [{"id": "m1"}], "total_pages": 1}
     )
@@ -260,7 +263,7 @@ def test_cmd_messages_stale_cache_refetches_first_page(monkeypatch, reset_messag
         return FakeApi()
 
     monkeypatch.setattr(inbox_mod, "show_message_list", fake_show)
-    monkeypatch.setattr(inbox_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     stale = _build_message_state(object(), {"messages": [{"id": "old"}], "total_pages": 1})
     stale["fetched_at"] = None  # помечен устаревшим
     messages_service.message_states[1] = stale
@@ -305,9 +308,13 @@ def test_message_navigation_next_lazy_loads_next_page(monkeypatch, reset_message
     async def fake_show(user_id, chat_id, index):
         shown.append(index)
 
+    async def fake_get_api(user_id):
+        return FakeApi()
+
     monkeypatch.setattr(inbox_mod, "show_message_list", fake_show)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     messages_service.message_states[1] = {
-        "api": FakeApi(), "messages": [{"id": "m1"}],
+        "messages": [{"id": "m1"}],
         "total_pages": 2, "loaded_pages": 1, "current_index": 0,
     }
 
@@ -334,9 +341,13 @@ def test_message_navigation_next_page_fetch_fails_does_not_advance_loaded_pages(
     async def fake_show(user_id, chat_id, index):
         pass
 
+    async def fake_get_api(user_id):
+        return FailingApi()
+
     monkeypatch.setattr(inbox_mod, "show_message_list", fake_show)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     messages_service.message_states[1] = {
-        "api": FailingApi(), "messages": [{"id": "m1"}],
+        "messages": [{"id": "m1"}],
         "total_pages": 2, "loaded_pages": 1, "current_index": 0,
     }
 
@@ -409,7 +420,7 @@ def test_message_open_renders_message(monkeypatch, reset_message_states):
     async def fake_get_api(user_id):
         return FakeApi()
 
-    monkeypatch.setattr(inbox_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     messages_service.message_states[1] = {
         "messages": [{"id": "m1", "title": "Тема письма", "sender": "Деканат"}],
     }
@@ -435,7 +446,7 @@ def test_message_open_falls_back_when_name_and_annotation_are_empty_strings(monk
     async def fake_get_api(user_id):
         return FakeApi()
 
-    monkeypatch.setattr(inbox_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     messages_service.message_states[1] = {
         "messages": [{"id": "m1", "title": "Тема из списка", "sender": "Деканат"}],
     }
@@ -471,7 +482,7 @@ def test_message_open_uses_html_and_escapes_unbalanced_markdown(monkeypatch, res
     async def fake_get_api(user_id):
         return FakeApi()
 
-    monkeypatch.setattr(inbox_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     messages_service.message_states[1] = {
         "messages": [{
             "id": "m1",
@@ -526,7 +537,7 @@ def test_message_refresh_reloads_first_page(monkeypatch, reset_message_states):
     async def fake_show(user_id, chat_id, index):
         pass
 
-    monkeypatch.setattr(inbox_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     monkeypatch.setattr(inbox_mod, "show_message_list", fake_show)
 
     asyncio.run(handle_message_callback(FakeCallbackQuery(user_id=1, data="msg_refresh")))
@@ -538,12 +549,15 @@ def test_cmd_messages_without_api_prompts_login(monkeypatch, reset_message_state
     async def fake_get_api(user_id):
         return None
 
-    monkeypatch.setattr(inbox_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     msg = FakeMessage(user_id=1)
 
     asyncio.run(cmd_messages(msg))
 
-    assert any("login" in a["text"].lower() for a in msg.answers)
+    # Клиент берётся вместе с загрузкой страницы (fresh_call) — ошибка
+    # авторизации заменяет статус «⏳ Загружаю сообщения...».
+    status = msg.replies[0]
+    assert any("login" in e["text"].lower() for e in status.edits)
 
 
 def test_cmd_messages_empty_inbox_reports_no_messages(monkeypatch, reset_message_states):
@@ -556,7 +570,7 @@ def test_cmd_messages_empty_inbox_reports_no_messages(monkeypatch, reset_message
     async def fake_get_api(user_id):
         return FakeApi()
 
-    monkeypatch.setattr(inbox_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     msg = FakeMessage(user_id=1)
 
     asyncio.run(cmd_messages(msg))

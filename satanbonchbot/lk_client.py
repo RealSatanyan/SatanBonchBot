@@ -47,6 +47,7 @@ from satanbonchbot.monitoring import  _note_parser_failure
 # квалифицированный), иначе `from lk_client import *` сделал бы снимок ссылки.
 __all__ = [
     "DebuggableBonchAPI",
+    "SessionExpired",
     "save_debug_dump",
     "get_timetable_api",
     "TimetableBonchAPI",
@@ -120,6 +121,19 @@ async def _lk_fetch(
             continue
         return status, text
     return status, text
+
+
+# Ответ ЛК (HTTP 200) на запрос без живой сессии — raspisanie.php, sendto2.php.
+ERR_MSG = "У Вас нет прав доступа. Или необходимо перезагрузить приложение.."
+
+
+class SessionExpired(ValueError):
+    """Сессия ЛК мертва (ERR_MSG или редирект на login=no) — нужен повторный вход.
+
+    Наследник ValueError с «Session expired» в тексте: существующие проверки
+    (`except ValueError` + поиск строки в цикле автоотметки и хэндлерах)
+    работают без изменений.
+    """
 
 
 class DebuggableBonchAPI(BonchAPI):
@@ -281,7 +295,6 @@ class DebuggableBonchAPI(BonchAPI):
         URL = "https://lk.sut.ru/cabinet/project/cabinet/forms/raspisanie.php"
         if week_number:
             URL += f"?week={week_number}"
-        ERR_MSG = "У Вас нет прав доступа. Или необходимо перезагрузить приложение.."
         headers = {
             "User-Agent": USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
@@ -323,7 +336,7 @@ class DebuggableBonchAPI(BonchAPI):
                 # путь раньше click_start_lesson).
                 if (text or "").strip() == ERR_MSG:
                     logging.warning("ЛК вернул ERR_MSG вместо расписания — похоже, сессия истекла.")
-                    raise ValueError("Session expired - ERR_MSG from LK. Need to re-authenticate.")
+                    raise SessionExpired("Session expired - ERR_MSG from LK. Need to re-authenticate.")
                 # Второй сигнал протухшей сессии — редирект на login=no. Тот же
                 # аргумент, что и для ERR_MSG выше: раньше это проверял только
                 # click_start_lesson, а get_current_lesson_details/
@@ -331,7 +344,7 @@ class DebuggableBonchAPI(BonchAPI):
                 # этом HTML и отдавали None — неотличимо от «пары сегодня нет».
                 if "login=no" in (text or ""):
                     logging.warning("ЛК вернул редирект на login=no — сессия истекла.")
-                    raise ValueError("Session expired - redirect to login=no. Need to re-authenticate.")
+                    raise SessionExpired("Session expired - redirect to login=no. Need to re-authenticate.")
                 self._refresh_cookies_view()
                 if use_cache:
                     self._raw_timetable_cache_html = text
@@ -586,8 +599,8 @@ class DebuggableBonchAPI(BonchAPI):
         Возвращает {'messages': [...], 'total_pages': int}.
 
         Постраничная загрузка нужна для ленивой подгрузки в боте: страница 1
-        отдаётся сразу, остальные — по мере листания. Вызывается на уже
-        авторизованном клиенте (get_message_api это гарантирует).
+        отдаётся сразу, остальные — по мере листания. Мёртвая сессия —
+        SessionExpired (повторный вход: lk_messages.fresh_call).
         """
         BASE_URL = 'https://lk.sut.ru/cabinet/project/cabinet/forms/message.php'
         empty = {'messages': [], 'total_pages': 1}
@@ -626,9 +639,17 @@ class DebuggableBonchAPI(BonchAPI):
                 return empty
 
             messages = parsers.parse_message_rows(text)
+            # Без живой сессии ЛК отдаёт вместо страницы ERR_MSG или короткий
+            # <script> с редиректом на login=no — раньше это читалось как пустой
+            # ящик. Смотрим только страницу без писем: письма видны лишь в живой
+            # сессии, а тема письма может сама содержать ссылку с login=no.
+            if not messages and ("login=no" in text or text.strip() == ERR_MSG):
+                raise SessionExpired(f"Session expired - message.php (страница {page}): ERR_MSG/login=no")
             total_pages = parsers.parse_total_message_pages(text)
             logging.debug("Страница %s сообщений: %s шт (всего страниц: %s)", page, len(messages), total_pages)
             return {'messages': messages, 'total_pages': total_pages}
+        except SessionExpired:
+            raise
         except Exception as e:
             logging.error('Ошибка при получении страницы %s сообщений: %s', page, e, exc_info=True)
             return empty
@@ -662,6 +683,12 @@ class DebuggableBonchAPI(BonchAPI):
                     message_data['name'] = html.unescape(message_data['name'])
                 return message_data
             except json.JSONDecodeError:
+                # Без живой сессии sendto2.php отдаёт ERR_MSG (или редирект на
+                # login=no) вместо JSON — раньше это открывалось как пустое
+                # письмо. Только для не-JSON: в JSON письма login=no может
+                # оказаться просто ссылкой в тексте.
+                if "login=no" in text or text.strip() == ERR_MSG:
+                    raise SessionExpired(f"Session expired - sendto2.php (письмо {message_id}): ERR_MSG/login=no") from None
                 # Если это не JSON, пытаемся парсить HTML
                 soup = BeautifulSoup(text, 'html.parser')
                 message_data = {
@@ -687,6 +714,8 @@ class DebuggableBonchAPI(BonchAPI):
                     message_data['annotation'] = annotation_elem.get('value', '') or annotation_elem.text.strip()
 
                 return message_data
+        except SessionExpired:
+            raise
         except Exception as e:
             logging.error('Ошибка при получении сообщения ЛК %s: %s', message_id, e, exc_info=True)
             return {}

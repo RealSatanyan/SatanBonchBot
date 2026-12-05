@@ -121,6 +121,47 @@ def test_empty_inbox_returns_zero(monkeypatch, temp_db):
     assert asyncio.run(check_new_messages_for_user(1)) == 0
 
 
+# --- мёртвая сессия ЛК -------------------------------------------------------
+
+def test_expired_session_relogs_in_once_and_notifies_from_retry(monkeypatch, temp_db, reset_registries):
+    """Регрессия: сессии ЛК неделями мертвы — get_message_api верил мёртвым
+    кукам, а заглушку login=no разбирали как пустой ящик, и опрос молча
+    рапортовал «новых нет». Теперь мёртвая страница — SessionExpired: ровно
+    один повторный вход и уведомление по повтору."""
+    from satanbonchbot import db, lk_client
+    _add_user(temp_db, 1)
+    db.set_last_seen_message_id(1, "m1")
+    fake_bot = _FakeBot()
+    monkeypatch.setattr(messages_service, "bot", fake_bot)
+    monkeypatch.setattr(lk_messages, "decrypt_password", lambda p: "plain-pw")
+    monkeypatch.setattr(lk_messages, "_relogin_failed_at", {})
+
+    class _DeadApi:
+        cookies = "dead-cookie"  # куки есть — get_message_api им верит
+
+        async def get_messages_page(self, page=1):
+            raise lk_client.SessionExpired("Session expired - redirect to login=no")
+
+    logins = []
+
+    class _FreshApi(_FakeApi):
+        def __init__(self):
+            super().__init__([_msg("m3"), _msg("m2"), _msg("m1")])
+
+        async def login(self, email, password):
+            logins.append((email, password))
+            return True
+
+    lk_client.apis[1] = _DeadApi()
+    monkeypatch.setattr(lk_client, "DebuggableBonchAPI", _FreshApi)
+
+    notified = asyncio.run(check_new_messages_for_user(1))
+
+    assert logins == [("e", "plain-pw")]
+    assert notified == 2
+    assert "Новых сообщений в ЛК: 2" in fake_bot.sent[0]['text']
+
+
 # --- тумблер уведомлений о сообщениях (B.1) ----------------------------------
 
 def test_messages_notifications_off_skips_poll_entirely(monkeypatch, temp_db):
