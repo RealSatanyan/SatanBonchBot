@@ -255,7 +255,10 @@ async def check_new_messages_for_user(user_id: int) -> int:
 SEND_PAUSE_SEC = 1
 # Новых записей «Файлов группы» за опрос; остальные — строкой «…и ещё N в ЛК».
 GROUP_FILES_PER_POLL = 10
-GROUP_FILE_TEXT_MAX = 600
+# Текст записи — целиком: преподы пишут там сами задания (даты, бригады,
+# аудитории). Режет только предел сообщения Telegram (4096, с запасом:
+# Telegram считает в UTF-16, эмодзи — за два).
+TELEGRAM_TEXT_MAX = 4000
 # Потолок страниц при разовой выгрузке архива — на случай, если пейджер ЛК
 # всегда показывает «Следующую».
 GROUP_FILES_MAX_PAGES = 30
@@ -352,10 +355,10 @@ async def _send_new_message_files(user_id: int, new_messages: list) -> None:
 
 async def _send_group_file_item(user_id: int, item: dict, silent: bool = False) -> None:
     """Запись «Файлов группы»: шапка и текст сообщением, затем её файлы документами."""
-    lines = ["📁 Новое в «Файлах группы»", f"📚 {item['subject']}", f"👤 {item['sender']} · {item['date']}"]
+    text = f"📁 Новое в «Файлах группы»\n📚 {item['subject']}\n👤 {item['sender']} · {item['date']}"
     if item['text']:
-        lines.append(_clip(item['text'], GROUP_FILE_TEXT_MAX))
-    await _send(bot.send_message, user_id, "\n".join(lines), disable_notification=silent)
+        text += "\n" + _clip(item['text'], TELEGRAM_TEXT_MAX - len(text) - 1)
+    await _send(bot.send_message, user_id, text, disable_notification=silent)
     await _send_lk_files(user_id, item['files'], group_file_caption(item), "Файлы группы", silent)
 
 

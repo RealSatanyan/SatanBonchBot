@@ -157,15 +157,18 @@ def test_pause_about_one_second_after_each_send(lk):
     assert lk.sleeps == [1, 1, 1, 1]
 
 
-def test_long_text_clipped_to_600_chars(lk):
+def test_teacher_text_comes_whole_and_only_telegrams_limit_clips_it(lk):
+    """Преподы пишут в «Файлах группы» сами задания: бригады, даты, аудитории —
+    обрезка на 600 знаках теряла конец. Режет только предел Telegram (4096)."""
     db.set_last_seen_group_file_id(1, 10)
-    lk.api = _FakeApi({1: _page([_row(20, text="а" * 700)])})
+    task = "05.11 а. 432/1 подготовить протокол. Работа 2, стр. 13: 1 бригада (Иванов, Петров).\n" * 9
+    lk.api = _FakeApi({1: _page([_row(20, text=task), _row(21, text="а" * 5000)])})
 
     asyncio.run(check_new_group_files_for_user(1))
 
-    body = lk.bot.sent[0]["text"].split("\n")[3]
-    assert len(body) == 600
-    assert body.endswith("…")
+    whole, clipped = (m["text"] for m in lk.bot.sent if m.get("text", "").startswith("📁 Новое"))
+    assert whole.endswith(task.strip())
+    assert len(clipped) <= 4096 and clipped.endswith("…")
 
 
 def test_at_most_ten_items_per_poll_then_more_in_lk_line(lk):
