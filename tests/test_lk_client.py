@@ -221,6 +221,34 @@ def test_get_raw_timetable_raises_on_login_no_redirect(monkeypatch):
         asyncio.run(scenario())
 
 
+class _BadGatewayStub(_FakeLoginSession):
+    """ClientSession, чей GET всегда отдаёт 502 от прокси."""
+
+    def get(self, url, **kwargs):
+        self.gets.append(url)
+        return _FakeResponse(502, "<html><title>502 Bad Gateway</title></html>")
+
+
+def test_get_raw_timetable_raises_on_http_error_and_keeps_last_good_page(monkeypatch):
+    """Регрессия: прокси отвечал 502 (30 раз за неделю 28.11–05.12) — страница
+    ошибки кэшировалась как расписание, gate читал в ней «пары сегодня нет» и
+    молча пропускал клик: ни отметки, ни предупреждения. Ответ >= 400 — это
+    «ЛК недоступен» (LKUnavailable, не ValueError: сессия тут ни при чём), а
+    последняя удачная страница остаётся для last_known_lesson_details."""
+    monkeypatch.setattr(lk_client, "_LK_RETRY_BACKOFF_SEC", 0)
+    _patch_session(monkeypatch, _BadGatewayStub)
+
+    async def scenario():
+        api = lk_client.DebuggableBonchAPI()
+        api._raw_timetable_cache_html, api._raw_timetable_cache_ts = "<html>good</html>", 1.0
+        with pytest.raises(lk_client.LKUnavailable, match="502"):
+            await api.get_raw_timetable()
+        return api._raw_timetable_cache_html
+
+    assert asyncio.run(scenario()) == "<html>good</html>"
+    assert not issubclass(lk_client.LKUnavailable, ValueError)
+
+
 # --- last_known_lesson_details: пара по последней удачной странице ----------
 
 def test_last_known_lesson_details_answers_from_last_good_page(monkeypatch, load_fixture):

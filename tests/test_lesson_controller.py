@@ -72,9 +72,11 @@ class _FakeApi:
 class _FakeBot:
     def __init__(self):
         self.sent = []
+        self.kwargs = []
 
-    async def send_message(self, user_id, text):
+    async def send_message(self, user_id, text, **kwargs):
         self.sent.append((user_id, text))
+        self.kwargs.append(kwargs)
 
 
 def _notify(monkeypatch, enabled, minutes=10):
@@ -205,7 +207,9 @@ def test_tick_warns_once_when_lk_down_during_scheduled_pair(monkeypatch):
     asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 43)))
     asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 46)))
 
-    assert len(bot.sent) == 1
+    # ожил — одно «✅ ЛК снова отвечает.», новые сбои в той же паре не повторяют ни то, ни другое
+    assert [t for _, t in bot.sent[1:]] == ["✅ ЛК снова отвечает."]
+    assert bot.kwargs == [{"disable_notification": True}] * 2  # без звука: это сигнал и агенту владельца
     assert api.click_calls == 0
 
 
@@ -505,3 +509,16 @@ def test_capture_artifacts_dumps_on_nonetype_attribute_error(monkeypatch):
         AttributeError("'NoneType' object has no attribute 'group'")))
 
     assert calls == ["parser_get_week_failed"]
+
+
+def test_tick_no_recovery_message_without_a_warning(monkeypatch):
+    """Один сбой (до LK_DOWN_ALERT_TICKS) и успех — ни предупреждения, ни «снова отвечает»."""
+    _notify(monkeypatch, enabled=False)
+    api, bot = _lk_down_api(last_known=_lesson_details()), _FakeBot()
+    c = _controller(api, bot)
+
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 30)))
+    api.current_details = None
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 33)))
+
+    assert bot.sent == []

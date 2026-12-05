@@ -54,6 +54,7 @@ class LessonController:
         self._gate_fail_key: Optional[str] = None
         self._gate_failures = 0
         self._lk_down_alerted_key: Optional[str] = None
+        self._lk_back_key: Optional[str] = None  # пара, в которой уже сказали «ЛК снова отвечает»
 
         # Интервалы пар (начало и конец)
         self.lesson_intervals = LESSON_INTERVALS
@@ -207,6 +208,7 @@ class LessonController:
                     await self._note_gate_failure(now_dt, current_idx)
                     return
                 self._gate_failures = 0
+                await self._note_gate_back(now_dt, current_idx)
             if current_details is None:
                 logging.info(
                     "Пара %s в %s не в расписании на сегодня — клик пропускаем (user_id=%s)",
@@ -278,12 +280,28 @@ class LessonController:
             text = (f"⚠️ ЛК не отвечает во время {idx + 1}-й пары. "
                     "Бот пробует отметить каждую минуту — если пара есть, отметься вручную.")
         try:
-            await self.bot.send_message(self.user_id, text)
+            # Без звука: человек на паре может отметиться сам, а шлюз владельца по этому
+            # сообщению заводит агенту разбор сбоя (personal-agents, gateway/watch.py).
+            await self.bot.send_message(self.user_id, text, disable_notification=True)
             self._lk_down_alerted_key = key
             logging.info("ЛК не отвечает %s проверок подряд — предупредил user_id=%s (пара %s)",
                          self._gate_failures, self.user_id, idx + 1)
         except Exception:
             logging.warning("Не удалось предупредить user_id=%s, что ЛК не отвечает",
+                            self.user_id, exc_info=True)
+
+    async def _note_gate_back(self, now_dt: datetime, idx: int) -> None:
+        """Gate снова достучался до ЛК: если в этой паре предупреждали «ЛК не
+        отвечает» — одно «✅ ЛК снова отвечает.» без звука (тот же сигнал и для
+        агента владельца, что разбирает сбой)."""
+        key = f"{now_dt.strftime('%Y-%m-%d')}_lesson_{idx}"
+        if self._lk_down_alerted_key != key or self._lk_back_key == key:
+            return
+        try:
+            await self.bot.send_message(self.user_id, "✅ ЛК снова отвечает.", disable_notification=True)
+            self._lk_back_key = key
+        except Exception:
+            logging.warning("Не удалось сообщить user_id=%s, что ЛК снова отвечает",
                             self.user_id, exc_info=True)
 
     def start(self) -> bool:
