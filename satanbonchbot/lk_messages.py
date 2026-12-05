@@ -85,7 +85,8 @@ async def fresh_call(user_id: int, call):
 
     get_message_api верит любым непустым кукам, а мёртвую сессию видно только
     по ответу ЛК — на SessionExpired один раз входим заново (relogin) и
-    повторяем. None — клиента нет: не авторизован или повторный вход не удался.
+    повторяем. None — клиента нет: не авторизован, повторный вход не удался
+    или ЛК и после него отдал заглушку входа.
     """
     api = await get_message_api(user_id)
     if api is None:
@@ -96,7 +97,12 @@ async def fresh_call(user_id: int, call):
         api = await relogin(user_id)
         if api is None:
             return None
-        return await call(api)
+        try:
+            return await call(api)
+        except lk_client.SessionExpired:
+            # Раньше вылетало мимо хэндлеров: «⏳ Отправляю…» висело, диалог не сбрасывался.
+            logging.warning("ЛК отдал заглушку входа и после повторного входа (user_id=%s)", user_id)
+            return None
 
 
 async def lk_search_recipients(message_api: DebuggableBonchAPI, query: str):

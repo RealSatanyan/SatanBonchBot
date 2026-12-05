@@ -888,3 +888,47 @@ def _async_return(value):
     async def _fn(*args, **kwargs):
         return value
     return _fn
+
+
+def _patch_session_dead_after_relogin(monkeypatch):
+    """Повторный вход прошёл, а ЛК и новому клиенту отдаёт заглушку входа."""
+    monkeypatch.setattr(lk_messages, "get_message_api", _async_return(_Api(dead=True)))
+    monkeypatch.setattr(lk_messages, "relogin", _async_return(_Api(dead=True)))
+
+
+def test_send_session_dead_after_relogin_shows_normal_failure(monkeypatch, reset_message_states):
+    """SessionExpired из повтора вылетал из fresh_call мимо хэндлера:
+    «⏳ Отправляю…» так и висело. Теперь это обычная неудача отправки."""
+    _patch_session_dead_after_relogin(monkeypatch)
+
+    async def fake_send(message_api, **kwargs):
+        message_api.check()
+        return True
+
+    monkeypatch.setattr(messages_mod, "lk_send_message", fake_send)
+    cb = FakeCallbackQuery(user_id=1)
+    state = FakeState(data={"recipient_id": 42, "title": "T", "text": "тело"}, state=UIStates.write_file)
+
+    asyncio.run(cb_write_nofile(cb, state))
+
+    assert cb.message.replies[0].edits[-1]["text"] == "❌ Не удалось отправить сообщение: id=42"
+    assert state._state is None
+
+
+def test_recipient_search_session_dead_after_relogin_asks_to_log_in(monkeypatch):
+    """То же в поиске получателя: вместо застрявшего диалога — просьба войти
+    заново, состояние FSM сброшено."""
+    _patch_session_dead_after_relogin(monkeypatch)
+
+    async def fake_search(api, query):
+        api.check()
+        return []
+
+    monkeypatch.setattr(messages_mod, "lk_search_recipients", fake_search)
+    msg = FakeMessage(text="Петров", user_id=1)
+    state = FakeState(state=UIStates.write_recipient)
+
+    asyncio.run(fsm_write_recipient(msg, state))
+
+    assert msg.answers[-1]["text"] == "❌ Не удалось войти в ЛК. Попробуй войти заново."
+    assert state._state is None
