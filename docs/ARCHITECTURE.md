@@ -41,16 +41,16 @@ L0  config · botcore · states            ← конфигурация и ин�
 | | `timetable_cache.py` | TTL-хелперы кэша расписания (метаданные снимка). |
 | | `monitoring.py` | `ParserFailureMonitor` — алерты админам о поломке парсера ЛК. |
 | **L3 — Клиенты sut.ru** | `public_timetable.py` | Публичное расписание `cabinet.sut.ru` без логина: список групп, расписание, фильтры. |
-| | `lk_client.py` | Авторизованный клиент ЛК (`DebuggableBonchAPI`), http-хелпер `_lk_fetch` с ретраями, реестр `apis`, синглтон `timetable_api`. |
+| | `lk_client.py` | Авторизованный клиент ЛК (`DebuggableBonchAPI`: страницы ЛК, «Файлы группы», скачивание файлов), http-хелпер `_lk_fetch` с ретраями, реестр `apis`, синглтон `timetable_api`. |
 | | `lk_messages.py` | Домен сообщений ЛК: `get_message_api`, поиск получателей, загрузка файла, отправка сообщения. Зависит от `lk_client`. |
 | | `lesson_controller.py` | `LessonController` — автоотметка занятий, реестр `controllers`. |
 | **L4 — Сервисы** | `timetable_service.py` | Загрузка расписания всех групп (кэш в памяти, TTL, фоновое обновление, прогресс). |
-| | `messages_service.py` | Список сообщений ЛК (постраничный кэш, состояние просмотра). |
+| | `messages_service.py` | Список сообщений ЛК (постраничный кэш, состояние просмотра), «Файлы группы», фоновый опрос ЛК: новые письма и записи, их файлы — документами в Telegram. |
 | | `login_service.py` | Авторизация пользователей в ЛК (`perform_login`, `auto_login_user`). |
 | **L5 — Обработчики** | `handlers/common.py` | Старт/онбординг, `/login`, `/help`, `/cancel`, fallback, пункты reply-меню. |
 | | `handlers/schedule/` | Пакет: расписание (`personal`, `group`, `teacher`, `room`, `common`). |
 | | `handlers/autoclick.py` | Автоотметка занятий (команды `LessonController` + меню). |
-| | `handlers/messages/` | Пакет: сообщения ЛК (`inbox` — чтение, `compose` — отправка). |
+| | `handlers/messages/` | Пакет: сообщения ЛК (`inbox` — чтение, `compose` — отправка, `files` — «Файлы группы»). |
 | | `handlers/profile.py` | Профиль: настройки уведомлений, повторный вход, выход. |
 | **L6 — Вход** | `main.py` | Регистрация роутеров, `on_startup/shutdown`, фоновые задачи, polling. |
 
@@ -82,7 +82,7 @@ L0  config · botcore · states            ← конфигурация и ин�
 | `lk_client` | `apis`, `timetable_api` |
 | `lesson_controller` | `controllers` |
 | `timetable_service` | `all_groups_timetable_cache`, `timetable_loading`, `timetable_progress*` |
-| `messages_service` | `message_states`, `pending_lk_messages` |
+| `messages_service` | `message_states`, `pending_lk_messages`, `group_files_states` |
 
 ### 3. Import-side-effects и порядок импортов
 

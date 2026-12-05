@@ -59,6 +59,7 @@ async def set_bot_commands(bot: Bot):
         BotCommand(command="help", description="Помощь и описание разделов"),
         BotCommand(command="cancel", description="Отменить текущее действие"),
         BotCommand(command="login", description="Войти в личный кабинет"),
+        BotCommand(command="files", description="Файлы группы из ЛК"),
     ]
     await bot.set_my_commands(commands)
 

@@ -20,6 +20,7 @@ from aiogram.types import (
 BTN_SCHEDULE = "📅 Расписание"
 BTN_AUTOCLICK = "✅ Автоотметка"
 BTN_MESSAGES = "✉️ Сообщения"
+BTN_FILES = "📁 Файлы группы"
 BTN_PROFILE = "👤 Профиль"
 BTN_HELP = "❓ Помощь"
 
@@ -157,8 +158,8 @@ def main_menu_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=BTN_SCHEDULE), KeyboardButton(text=BTN_AUTOCLICK)],
-            [KeyboardButton(text=BTN_MESSAGES), KeyboardButton(text=BTN_PROFILE)],
-            [KeyboardButton(text=BTN_HELP)],
+            [KeyboardButton(text=BTN_MESSAGES), KeyboardButton(text=BTN_FILES)],
+            [KeyboardButton(text=BTN_PROFILE), KeyboardButton(text=BTN_HELP)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Выбери раздел в меню снизу",
@@ -176,6 +177,10 @@ HELP_TEXT = (
     "Нужен вход в ЛК. Включается и выключается кнопкой.\n\n"
     "✉️ <b>Сообщения</b>\n"
     "Чтение входящих и отправка сообщений через ЛК. Нужен вход в ЛК.\n\n"
+    "📁 <b>Файлы группы</b>\n"
+    "Методички и задания из раздела ЛК «Файлы группы»: листай записи и "
+    "скачивай файлы прямо в чат. Новые записи с файлами бот присылает сам. "
+    "Нужен вход в ЛК.\n\n"
     "👤 <b>Профиль</b>\n"
     "Твой email, статус входа в ЛК, настройки уведомлений, "
     "повторный вход и выход.\n\n"
@@ -189,6 +194,7 @@ HELP_TEXT = (
     "<b>Команды:</b>\n"
     "/start — главное меню\n"
     "/login — войти в ЛК\n"
+    "/files — файлы группы из ЛК\n"
     "/help — эта справка\n"
     "/cancel — отменить текущее действие"
 )
@@ -290,7 +296,7 @@ def subs_settings_text(schedule_on: bool, messages_on: bool) -> str:
         "📢 Уведомления бота\n\n"
         "Бот сам пишет, когда что-то меняется. Здесь можно отключить ненужное.\n\n"
         f"{'🔔' if schedule_on else '🔕'} Изменения расписания группы\n"
-        f"{'🔔' if messages_on else '🔕'} Новые сообщения в ЛК\n\n"
+        f"{'🔔' if messages_on else '🔕'} Новые сообщения и «Файлы группы» в ЛК\n\n"
         "Нажми на пункт, чтобы переключить."
     )
 
@@ -302,7 +308,7 @@ def subs_settings_kb(schedule_on: bool, messages_on: bool) -> InlineKeyboardMark
             callback_data="m:subs:toggle:schedule",
         )],
         [InlineKeyboardButton(
-            text="✉️ Новые сообщения ЛК: " + ("вкл ✅" if messages_on else "выкл 🚫"),
+            text="✉️ Сообщения и файлы ЛК: " + ("вкл ✅" if messages_on else "выкл 🚫"),
             callback_data="m:subs:toggle:messages",
         )],
     ])

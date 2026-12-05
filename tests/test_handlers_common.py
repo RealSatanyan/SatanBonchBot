@@ -8,7 +8,7 @@ import asyncio
 from types import SimpleNamespace
 
 from satanbonchbot.handlers import  common
-from satanbonchbot.handlers.common import  cmd_login, cmd_start, cmd_cancel, fallback_handler
+from satanbonchbot.handlers.common import  cmd_login, cmd_start, cmd_cancel, fallback_handler, menu_files
 
 
 class FakeMessage:
@@ -286,3 +286,37 @@ def test_fsm_login_password_completes_login(monkeypatch, reset_rate_limit):
 
     status = msg.replies[0]
     assert any("вошёл" in a["text"] for a in status.answers)
+
+
+# --- кнопка «📁 Файлы группы» -------------------------------------------------
+
+def test_menu_files_unregistered_prompts_login(temp_db, monkeypatch):
+    opened = []
+
+    async def fake_cmd_files(message):
+        opened.append(message)
+
+    monkeypatch.setattr(common, "cmd_files", fake_cmd_files)
+    msg = FakeMessage(text="📁 Файлы группы", user_id=1)
+
+    asyncio.run(menu_files(msg, FakeState()))
+
+    assert opened == []
+    assert msg.answers[0]["reply_markup"].inline_keyboard[0][0].callback_data == "m:login"
+
+
+def test_menu_files_registered_opens_browser(temp_db, monkeypatch):
+    _register(temp_db, 1)
+    opened = []
+
+    async def fake_cmd_files(message):
+        opened.append(message)
+
+    monkeypatch.setattr(common, "cmd_files", fake_cmd_files)
+    msg = FakeMessage(text="📁 Файлы группы", user_id=1)
+    state = FakeState(state="UIStates:write_text")
+
+    asyncio.run(menu_files(msg, state))
+
+    assert opened == [msg]
+    assert state._state is None  # начатый диалог сброшен, как у других пунктов меню

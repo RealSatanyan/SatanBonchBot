@@ -19,6 +19,7 @@ from satanbonchbot.keyboards import  (
     BTN_SCHEDULE,
     BTN_AUTOCLICK,
     BTN_MESSAGES,
+    BTN_FILES,
     BTN_PROFILE,
     BTN_HELP,
     HELP_TEXT,
@@ -40,6 +41,7 @@ from satanbonchbot.login_service import  (
 )
 from satanbonchbot.security import  check_login_rate_limit, format_retry_after
 from satanbonchbot.handlers.autoclick import  send_autoclick_panel
+from satanbonchbot.handlers.messages.files import  cmd_files
 
 router = Router()
 
@@ -60,6 +62,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
         "📅 Расписание — групп, преподавателей и аудиторий\n"
         "✅ Автоотметка — сам отмечаю тебя на парах в ЛК\n"
         "✉️ Сообщения ЛК — читать и отправлять\n"
+        "📁 Файлы группы — методички и задания из ЛК\n"
         "🔔 Уведомления о начале пар\n\n"
         "Расписание доступно сразу — жми «📅 Расписание» в меню снизу.\n"
         "Для автоотметки, личного расписания и сообщений нужно войти "
@@ -146,6 +149,19 @@ async def menu_messages(message: types.Message, state: FSMContext):
         )
         return
     await message.answer("✉️ Сообщения личного кабинета:", reply_markup=messages_menu_kb())
+
+
+@router.message(F.text == BTN_FILES)
+async def menu_files(message: types.Message, state: FSMContext):
+    await state.clear()
+    if not is_registered(message.from_user.id):
+        await message.answer(
+            "📁 Здесь — «Файлы группы» из ЛК: методички и задания от преподавателей.\n"
+            "Для этого нужно войти в личный кабинет.",
+            reply_markup=login_prompt_kb(),
+        )
+        return
+    await cmd_files(message)
 
 
 @router.message(F.text == BTN_PROFILE)

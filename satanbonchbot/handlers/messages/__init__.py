@@ -13,14 +13,16 @@
 Поддомены:
 - inbox   — чтение входящих ЛК (/messages, навигация, открытие сообщения)
 - compose — отправка сообщения ЛК (получатель, тема, текст, вложение)
+- files   — «📁 Файлы группы» ЛК (/files, листание, скачивание файлов)
 """
 
 from aiogram import Router
 
-from satanbonchbot.handlers.messages import  inbox, compose
+from satanbonchbot.handlers.messages import  inbox, compose, files
 
 router = Router()
 router.include_router(inbox.router)
 router.include_router(compose.router)
+router.include_router(files.router)
 
 __all__ = ["router"]

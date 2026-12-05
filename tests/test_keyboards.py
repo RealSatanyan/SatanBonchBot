@@ -25,6 +25,20 @@ def test_main_menu_has_all_sections():
     assert keyboards.BTN_HELP in texts
 
 
+def test_subs_messages_toggle_also_names_group_files():
+    """Опрос «Файлов группы» — под тем же тумблером, что и сообщения."""
+    assert "Файлы группы" in keyboards.subs_settings_text(schedule_on=True, messages_on=True)
+    toggle = _inline_buttons(keyboards.subs_settings_kb(schedule_on=True, messages_on=True))[1]
+    assert toggle.callback_data == "m:subs:toggle:messages"
+    assert "файлы" in toggle.text
+
+
+def test_main_menu_group_files_next_to_messages():
+    rows = [[btn.text for btn in row] for row in keyboards.main_menu_kb().keyboard]
+    assert [keyboards.BTN_MESSAGES, keyboards.BTN_FILES] in rows
+    assert keyboards.BTN_FILES == "📁 Файлы группы"
+
+
 # --- schedule_menu_kb --------------------------------------------------------
 
 def test_schedule_menu_shows_my_schedule_only_when_logged_in():
@@ -117,5 +131,6 @@ def test_notify_settings_text_disabled():
 
 def test_help_text_covers_main_sections():
     help_text = keyboards.HELP_TEXT
-    for keyword in ("Расписание", "Автоотметка", "Сообщения", "Профиль", "/login", "/help"):
+    for keyword in ("Расписание", "Автоотметка", "Сообщения", "Файлы группы", "Профиль",
+                    "/login", "/help", "/files"):
         assert keyword in help_text

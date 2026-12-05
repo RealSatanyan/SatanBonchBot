@@ -16,7 +16,7 @@
 подписью-контрактом (`group_file_caption`, `message_file_caption`).
 
 Внутреннее изменяемое состояние сервиса (`message_states`,
-`pending_lk_messages`) читается и пишется хэндлерами в main.py. Внешний
+`pending_lk_messages`, `group_files_states`) читается и пишется хэндлерами. Внешний
 доступ — строго через `import messages_service; messages_service.message_states`
 (модуль-квалифицированный), иначе `from import`-копия зафиксирует устаревшую
 ссылку. Поэтому эти словари исключены из `__all__`.
@@ -48,6 +48,8 @@ __all__ = [
     'check_new_messages_for_user',
     'check_new_group_files_for_user',
     'load_group_files_page',
+    'show_group_file',
+    'send_group_file_documents',
     'group_file_caption',
     'message_file_caption',
     'message_poll_loop',
@@ -64,6 +66,10 @@ MESSAGES_CACHE_TTL_SEC = 300
 
 # Словарь {(user_id, recipient_id): {'text': str, 'title': str, 'label': str}}
 pending_lk_messages = {}
+
+# Просмотр «Файлов группы»: {user_id: {'items': [...], 'loaded_pages': int,
+# 'total_pages': int, 'per_page': int}} — записи из parsers.parse_group_files.
+group_files_states = {}
 
 
 def format_message_count(loaded: int, total_pages: int, per_page: int, has_more: bool) -> str:
@@ -345,6 +351,51 @@ async def _send_group_file_item(user_id: int, item: dict, silent: bool = False) 
         lines.append(_clip(item['text'], GROUP_FILE_TEXT_MAX))
     await _send(bot.send_message, user_id, "\n".join(lines), disable_notification=silent)
     await _send_lk_files(user_id, item['files'], group_file_caption(item), "Файлы группы", silent)
+
+
+async def send_group_file_documents(user_id: int, item: dict) -> None:
+    """«📥 Скачать файлы»: файлы записи документами с подписью «📁 Тема»."""
+    await _send_lk_files(user_id, item['files'], group_file_caption(item), "Файлы группы")
+
+
+async def show_group_file(user_id: int, chat_id: int, index: int):
+    """
+    Показывает запись «Файлов группы» №index: отправитель, дата, тема, текст
+    и имена файлов. Кнопки — ◀️/▶️, «📥 Скачать файлы», «🔄 Обновить».
+    """
+    state = group_files_states.get(user_id)
+    if not state or not 0 <= index < len(state['items']):
+        return
+    items = state['items']
+    item = items[index]
+    has_more_pages = state['loaded_pages'] < state['total_pages']
+    count = format_message_count(len(items), state['total_pages'], state['per_page'], has_more_pages)
+
+    # HTML, как у входящих: Markdown ронял Telegram на `*`/`_`/`[` из текстов ЛК.
+    text = f"{'🔴 ' if item['unread'] else ''}<b>📁 Файлы группы — {index + 1} из {html.escape(count)}</b>\n\n"
+    text += f"📅 <b>Дата:</b> {html.escape(item['date'])}\n"
+    text += f"👤 <b>Отправитель:</b> {html.escape(item['sender'])}\n"
+    text += f"📚 <b>Тема:</b> {html.escape(item['subject'])}\n"
+    if item['text']:
+        text += f"\n{html.escape(_clip(item['text'], 1500))}\n"
+    if item['files']:
+        text += "\n📎 <b>Файлы:</b>\n" + "".join(f"  • {html.escape(f['name'])}\n" for f in item['files'])
+
+    nav = []
+    if index > 0:
+        nav.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"gf_prev_{index}"))
+    if index < len(items) - 1 or has_more_pages:
+        nav.append(InlineKeyboardButton(text="Вперёд ▶️", callback_data=f"gf_next_{index}"))
+    keyboard = [nav] if nav else []
+    if item['files']:
+        keyboard.append([InlineKeyboardButton(text="📥 Скачать файлы", callback_data=f"gf_dl_{item['id']}")])
+    keyboard.append([InlineKeyboardButton(text="🔄 Обновить", callback_data="gf_refresh")])
+
+    try:
+        await bot.send_message(chat_id, text, parse_mode="HTML",
+                               reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
+    except Exception as e:
+        logging.error("Ошибка при отправке записи «Файлов группы»: %s", e)
 
 
 async def load_group_files_page(user_id: int, page: int = 1):
