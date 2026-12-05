@@ -3,12 +3,13 @@
 Flow «✏️ Написать» с вложением файла (B.2), чтение входящих (C.2 №1–2),
 парсинг аргументов /send_lk (C.2 №3). Сеть замокана: get_message_api /
 lk_upload_file / lk_send_message / lk_search_recipients подменяются фейками.
-Входящие ходят в ЛК через lk_messages.fresh_call, а тот берёт клиент из
-lk_messages.get_message_api — его и подменяем для хэндлеров входящих.
+И входящие, и отправка ходят в ЛК через lk_messages.fresh_call, а тот берёт
+клиент из lk_messages.get_message_api — его и подменяем.
 """
 import asyncio
 from types import SimpleNamespace
 
+from satanbonchbot import lk_client
 from satanbonchbot import lk_messages
 from satanbonchbot.handlers.messages import compose as messages_mod
 from satanbonchbot.handlers.messages import inbox as inbox_mod
@@ -122,7 +123,7 @@ def _patch_lk(monkeypatch, *, upload_idinfo=0, send_ok=True):
         send_calls.append(kwargs)
         return send_ok
 
-    monkeypatch.setattr(messages_mod, "get_message_api", fake_get_message_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_message_api)
     monkeypatch.setattr(messages_mod, "lk_upload_file", fake_upload)
     monkeypatch.setattr(messages_mod, "lk_send_message", fake_send)
     return send_calls
@@ -371,7 +372,7 @@ def test_send_lk_numeric_id_sends_directly(monkeypatch):
         send_calls.append(kwargs)
         return True
 
-    monkeypatch.setattr(messages_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     monkeypatch.setattr(messages_mod, "lk_send_message", fake_send)
 
     asyncio.run(cmd_send_lk(FakeMessage(text="/send_lk 113714 Привет бот", user_id=1)))
@@ -392,7 +393,7 @@ def test_send_lk_name_with_initials_searches_recipient(monkeypatch):
         search_calls.append(query)
         return []
 
-    monkeypatch.setattr(messages_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     monkeypatch.setattr(messages_mod, "lk_search_recipients", fake_search)
 
     asyncio.run(cmd_send_lk(FakeMessage(text="/send_lk Платонов Д.И. Реально работает?", user_id=1)))
@@ -588,7 +589,7 @@ def test_send_lk_id_send_failure_reports_error(monkeypatch):
     async def fake_send(**kwargs):
         return False
 
-    monkeypatch.setattr(messages_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     monkeypatch.setattr(messages_mod, "lk_send_message", fake_send)
     msg = FakeMessage(text="/send_lk 100 текст", user_id=1)
 
@@ -611,7 +612,7 @@ def test_send_lk_single_search_result_sends(monkeypatch):
         sent.append(kwargs)
         return True
 
-    monkeypatch.setattr(messages_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     monkeypatch.setattr(messages_mod, "lk_search_recipients", fake_search)
     monkeypatch.setattr(messages_mod, "lk_send_message", fake_send)
     msg = FakeMessage(text="/send_lk Иванов И.И. привет", user_id=1)
@@ -631,7 +632,7 @@ def test_send_lk_multiple_results_offers_choice(monkeypatch):
     async def fake_search(api, query):
         return [{"id": 1, "label": "Иванов И.И."}, {"id": 2, "label": "Иванов И.П."}]
 
-    monkeypatch.setattr(messages_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     monkeypatch.setattr(messages_mod, "lk_search_recipients", fake_search)
     msg = FakeMessage(text="/send_lk Иванов привет всем", user_id=1)
 
@@ -657,7 +658,7 @@ def test_lk_send_callback_sends_pending_message(monkeypatch):
         sent.append(kwargs)
         return True
 
-    monkeypatch.setattr(messages_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     monkeypatch.setattr(messages_mod, "lk_send_message", fake_send)
 
     asyncio.run(handle_lk_send_callback(FakeCallbackQuery(user_id=1, data="lk_send_0_77")))
@@ -681,7 +682,7 @@ def test_lk_send_overlapping_recipient_across_two_searches_does_not_cross_contam
     async def fake_search(api, query):
         return [{"id": 1, "label": "Иванов И.И."}, {"id": 2, "label": "Иванов И.П."}]
 
-    monkeypatch.setattr(messages_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     monkeypatch.setattr(messages_mod, "lk_search_recipients", fake_search)
 
     msg1 = FakeMessage(text="/send_lk Иванов Текст-раз", user_id=1)
@@ -731,7 +732,7 @@ def test_fsm_write_recipient_numeric_id_goes_to_title(monkeypatch):
     async def fake_get_api(uid):
         return object()
 
-    monkeypatch.setattr(messages_mod, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
     state = FakeState()
 
     asyncio.run(fsm_write_recipient(FakeMessage(text="12345", user_id=1), state))
@@ -765,3 +766,125 @@ def test_cb_write_pick_selects_recipient_from_results():
 
     assert state._data["recipient_id"] == 9
     assert state._state == UIStates.write_title
+
+
+# --- мёртвая сессия: один повторный вход и один повтор (fresh_call) ---------
+
+class _Api:
+    """Клиент ЛК для хэндлеров записи: мёртвый (сессия истекла) или живой."""
+
+    def __init__(self, dead):
+        self.dead = dead
+        self.cookies = "cookie"
+
+    def check(self):
+        if self.dead:
+            raise lk_client.SessionExpired("Session expired - redirect to login=no")
+
+
+def _patch_dead_session(monkeypatch):
+    """get_message_api отдаёт мёртвый клиент, relogin подменяет его живым —
+    как в проде (lk_client.apis). Возвращает список вызовов relogin."""
+    current = {"api": _Api(dead=True)}
+    relogins = []
+
+    async def fake_get_api(uid):
+        return current["api"]
+
+    async def fake_relogin(uid):
+        relogins.append(uid)
+        current["api"] = _Api(dead=False)
+        return current["api"]
+
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_api)
+    monkeypatch.setattr(lk_messages, "relogin", fake_relogin)
+    return relogins
+
+
+def test_send_lk_dead_session_relogs_in_once_and_sends(monkeypatch):
+    """Регрессия: письмо из бота уходило в ЛК на мёртвой сессии — ЛК отдавал
+    заглушку входа, пользователь видел «не удалось отправить». Теперь — один
+    повторный вход и одна повторная отправка."""
+    relogins = _patch_dead_session(monkeypatch)
+    sent = []
+
+    async def fake_send(message_api, **kwargs):
+        message_api.check()
+        sent.append(kwargs)
+        return True
+
+    monkeypatch.setattr(messages_mod, "lk_send_message", fake_send)
+    msg = FakeMessage(text="/send_lk 113714 Привет", user_id=1)
+
+    asyncio.run(cmd_send_lk(msg))
+
+    assert relogins == [1]
+    assert [s["recipient_id"] for s in sent] == [113714]
+    assert any("успешно отправлено" in e["text"] for e in msg.replies[0].edits)
+
+
+def test_send_lk_failure_without_session_stub_is_not_retried(monkeypatch):
+    """Таймаут или 5xx (lk_send_message отдаёт False) могли и дойти до ЛК —
+    ни повторного входа, ни второй отправки: дубль хуже ошибки."""
+    relogins = _patch_dead_session(monkeypatch)
+    monkeypatch.setattr(lk_messages, "get_message_api", _async_return(_Api(dead=False)))
+    attempts = []
+
+    async def fake_send(message_api, **kwargs):
+        attempts.append(kwargs)
+        return False
+
+    monkeypatch.setattr(messages_mod, "lk_send_message", fake_send)
+
+    asyncio.run(cmd_send_lk(FakeMessage(text="/send_lk 100 текст", user_id=1)))
+
+    assert relogins == []
+    assert len(attempts) == 1
+
+
+def test_write_recipient_search_dead_session_relogs_in_once(monkeypatch):
+    """Поиск получателя на мёртвой сессии раньше отвечал «не нашёл получателя»."""
+    relogins = _patch_dead_session(monkeypatch)
+
+    async def fake_search(api, query):
+        api.check()
+        return [{"id": 55, "label": "Петров П.П."}]
+
+    monkeypatch.setattr(messages_mod, "lk_search_recipients", fake_search)
+    state = FakeState()
+
+    asyncio.run(fsm_write_recipient(FakeMessage(text="Петров", user_id=1), state))
+
+    assert relogins == [1]
+    assert state._state == UIStates.write_title
+    assert state._data["recipient_id"] == 55
+
+
+def test_file_attach_dead_session_relogs_in_once_then_uploads_and_sends(monkeypatch, reset_message_states):
+    relogins = _patch_dead_session(monkeypatch)
+    sent = []
+
+    async def fake_upload(message_api, filename, id=0):
+        message_api.check()
+        return 777
+
+    async def fake_send(message_api, **kwargs):
+        message_api.check()
+        sent.append(kwargs)
+        return True
+
+    monkeypatch.setattr(messages_mod, "lk_upload_file", fake_upload)
+    monkeypatch.setattr(messages_mod, "lk_send_message", fake_send)
+    msg = FakeMessage(document=_doc(1000, "отчёт.pdf"), user_id=1)
+    state = FakeState(data={"recipient_id": 9, "title": "T", "text": "тело"}, state=UIStates.write_file)
+
+    asyncio.run(fsm_write_file_attach(msg, state))
+
+    assert relogins == [1]  # после входа клиент живой — отправка повторного входа не просит
+    assert [s["idinfo"] for s in sent] == [777]
+
+
+def _async_return(value):
+    async def _fn(*args, **kwargs):
+        return value
+    return _fn

@@ -129,6 +129,11 @@ async def _lk_fetch(
 ERR_MSG = "У Вас нет прав доступа. Или необходимо перезагрузить приложение.."
 
 
+def is_session_stub(text: str) -> bool:
+    """Заглушка мёртвой сессии вместо ответа ЛК: ERR_MSG или <script> с редиректом на login=no."""
+    return "login=no" in (text or "") or (text or "").strip() == ERR_MSG
+
+
 class LKUnavailable(Exception):
     """ЛК (или прокси до него) ответил ошибкой HTTP >= 400 — страница не получена.
 

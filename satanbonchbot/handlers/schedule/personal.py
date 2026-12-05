@@ -2,8 +2,8 @@
 
 Поддомен пакета handlers.schedule (разрез A.2b из единого handlers/schedule.py).
 Команда /timetable, навигация по неделям, пресеты «Сегодня/Завтра», пункт меню
-«Моё расписание». Поведение хэндлеров не менялось — только перенос в свой файл
-со своим Router().
+«Моё расписание». Расписание из ЛК читается через lk_messages.fresh_call:
+мёртвая сессия — один повторный вход и повтор.
 """
 
 import asyncio
@@ -19,6 +19,7 @@ from aiogram.types import CallbackQuery, FSInputFile
 from satanbonchbot.keyboards import  login_prompt_kb, get_week_navigation_buttons
 from satanbonchbot.db import  is_registered, get_user_group
 from satanbonchbot import lk_client
+from satanbonchbot import lk_messages
 from satanbonchbot import timetable_service
 from satanbonchbot.formatting import  (
     format_timetable,
@@ -30,6 +31,17 @@ from satanbonchbot.rendering import  generate_timetable_image
 from satanbonchbot.login_service import  auto_login_user
 
 router = Router()
+
+
+async def _personal_timetable(user_id: int, week_offset: int):
+    """
+    Личное расписание из ЛК через fresh_call: мёртвая сессия — один повторный
+    вход и повтор. Войти заново не вышло — SessionExpired, как и без повтора.
+    """
+    timetable = await lk_messages.fresh_call(user_id, lambda api: api.get_timetable(week_offset=week_offset))
+    if timetable is None:
+        raise lk_client.SessionExpired("Session expired - повторный вход в ЛК не удался")
+    return timetable
 
 
 def _user_group_timetable(user_id: int):
@@ -59,7 +71,7 @@ async def process_image_week(callback_query: CallbackQuery):
 
     try:
         # Получаем расписание для выбранной недели
-        timetable = await lk_client.apis[user_id].get_timetable(week_offset=week_offset)
+        timetable = await _personal_timetable(user_id, week_offset)
 
         # Генерируем изображение (с обогащением полным ФИО — задача B.2).
         # Рендер синхронный (PIL) — выносим в поток, чтобы не морозить
@@ -108,7 +120,7 @@ async def process_week_navigation(callback_query: CallbackQuery):
             await callback_query.answer("Сначала авторизуйтесь с помощью /login.", show_alert=True)
             return
 
-        timetable = await lk_client.apis[user_id].get_timetable(week_offset=week_offset)
+        timetable = await _personal_timetable(user_id, week_offset)
 
         # Форматируем расписание
         formatted_timetable = format_timetable(
@@ -142,7 +154,7 @@ async def process_my_day(callback_query: CallbackQuery):
         target = today + timedelta(days=offset)
         week_offset = _week_offset_for_date(target, today)
 
-        timetable = await lk_client.apis[user_id].get_timetable(week_offset=week_offset)
+        timetable = await _personal_timetable(user_id, week_offset)
         day_lessons = filter_personal_lessons_by_date(timetable, target.strftime("%Y-%m-%d"))
         label = "Сегодня" if offset == 0 else "Завтра"
         title = f"{label} ({target.strftime('%d.%m')})"
@@ -173,7 +185,7 @@ async def cmd_timetable(message: types.Message, uid: int = None):
 
     try:
         # Получаем расписание для текущей недели
-        timetable = await lk_client.apis[user_id].get_timetable(week_offset=0)
+        timetable = await _personal_timetable(user_id, 0)
 
         # Форматируем расписание
         formatted_timetable = format_timetable(

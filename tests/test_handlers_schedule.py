@@ -10,6 +10,7 @@ import os
 from types import SimpleNamespace
 
 from satanbonchbot import lk_client
+from satanbonchbot import lk_messages
 from satanbonchbot.handlers.schedule import  personal, group, teacher, room
 from satanbonchbot.handlers.schedule import  common as sched_common
 
@@ -75,12 +76,16 @@ class FakeState:
 class _FakeUserAPI:
     """Фейк DebuggableBonchAPI: личное расписание без сети."""
 
+    cookies = "live"  # get_message_api (fresh_call) верит клиенту с куками
+
     async def get_timetable(self, week_offset=0):
         return []
 
 
 class _ExpiredSessionUserAPI:
     """Фейк DebuggableBonchAPI: сессия истекла (get_raw_timetable уже бросил бы это)."""
+
+    cookies = "dead"
 
     async def get_timetable(self, week_offset=0):
         raise ValueError("Session expired - ERR_MSG from LK. Need to re-authenticate.")
@@ -115,6 +120,31 @@ def test_cmd_timetable_authorized_sends_schedule(reset_registries):
 
     asyncio.run(personal.cmd_timetable(msg, uid=1))
 
+    assert len(msg.answers) == 1
+    assert msg.answers[0].get('reply_markup') is not None
+
+
+def test_cmd_timetable_dead_session_relogs_in_once_and_shows_schedule(monkeypatch, reset_registries):
+    """Регрессия: личное расписание читалось из ЛК мимо fresh_call — на мёртвой
+    сессии пользователь получал «выполни /login», хотя бот мог войти сам."""
+    class _DeadAPI(_ExpiredSessionUserAPI):
+        async def get_timetable(self, week_offset=0):
+            raise lk_client.SessionExpired("Session expired - redirect to login=no")
+
+    relogins = []
+
+    async def fake_relogin(uid):
+        relogins.append(uid)
+        lk_client.apis[uid] = _FakeUserAPI()
+        return lk_client.apis[uid]
+
+    lk_client.apis[1] = _DeadAPI()
+    monkeypatch.setattr(lk_messages, "relogin", fake_relogin)
+    msg = FakeMessage(user_id=1)
+
+    asyncio.run(personal.cmd_timetable(msg, uid=1))
+
+    assert relogins == [1]
     assert len(msg.answers) == 1
     assert msg.answers[0].get('reply_markup') is not None
 

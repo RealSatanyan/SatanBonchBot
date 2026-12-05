@@ -717,6 +717,64 @@ def test_lk_send_message_does_not_retry_ambiguous_failure(monkeypatch):
     assert sink[0].calls == 1  # ровно одна попытка — дубль не создаётся
 
 
+# --- запись в ЛК без живой сессии: SessionExpired, повтор — в fresh_call -------
+
+# Ответ ЛК на запрос без живой сессии: <script> с редиректом на login=no или ERR_MSG.
+_LOGIN_STUBS = [
+    b"<script>window.location.href='https://lk.sut.ru/cabinet/?login=no';</script>",
+    lk_client.ERR_MSG.encode("utf-8"),
+]
+
+
+class _UploadResponse(_FlakyResponse):
+    """Ответ на загрузку вложения: lk_upload_file зовёт raise_for_status()."""
+
+    def raise_for_status(self):
+        pass
+
+
+@pytest.mark.parametrize("stub", _LOGIN_STUBS, ids=["login_no", "err_msg"])
+@pytest.mark.parametrize("call", ["send", "search", "upload"])
+def test_lk_write_raises_session_expired_on_login_stub(monkeypatch, tmp_path, stub, call):
+    """Заглушка входа вместо ответа — ЛК ничего не принял: сообщение не ушло,
+    файл не загружен, поиск не выполнен. Раньше это читалось как «не
+    отправилось» / «никого не нашли» и повторного входа не было; теперь —
+    SessionExpired, по которому fresh_call входит заново и повторяет."""
+    monkeypatch.setattr(lk_client, "_LK_RETRY_BACKOFF_SEC", 0)
+    sink = []
+    response = _UploadResponse(200, stub) if call == "upload" else _FlakyResponse(200, stub)
+    _patch_session(monkeypatch, _scripted_session_cls([response], sink))
+    attachment = tmp_path / "отчёт.pdf"
+    attachment.write_bytes(b"%PDF")
+
+    async def scenario():
+        api = lk_client.DebuggableBonchAPI()
+        if call == "send":
+            return await lk_messages.lk_send_message(api, 42, "Тема", "Текст")
+        if call == "search":
+            return await lk_messages.lk_search_recipients(api, "Иванов")
+        return await lk_messages.lk_upload_file(api, str(attachment))
+
+    with pytest.raises(lk_client.SessionExpired):
+        asyncio.run(scenario())
+    assert sink[0].calls == 1
+
+
+def test_lk_send_message_5xx_is_failure_without_retry(monkeypatch):
+    """5xx после отправки — не заглушка входа: могло и уйти. Ни повтора, ни
+    SessionExpired — честный False, чтобы не было дубля."""
+    monkeypatch.setattr(lk_client, "_LK_RETRY_BACKOFF_SEC", 0)
+    sink = []
+    _patch_session(monkeypatch, _scripted_session_cls(
+        [_FlakyResponse(502, b"Bad Gateway"), _FlakyResponse(200, b"")], sink))
+
+    async def scenario():
+        return await lk_messages.lk_send_message(lk_client.DebuggableBonchAPI(), 42, "Тема", "Текст")
+
+    assert asyncio.run(scenario()) is False
+    assert sink[0].calls == 1
+
+
 # --- «Файлы группы»: страница списка -----------------------------------------
 
 _GROUP_FILES_URL = "https://lk.sut.ru/cabinet/project/cabinet/forms/files_group_pr.php"

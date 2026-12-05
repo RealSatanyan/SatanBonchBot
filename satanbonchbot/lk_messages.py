@@ -157,6 +157,9 @@ async def lk_search_recipients(message_api: DebuggableBonchAPI, query: str):
 
         # Парсим строки вида "ФИО (id=12345)"
         results = parsers.parse_recipients(html_text)
+        # Без живой сессии ЛК отдаёт заглушку входа — это не «никого не нашли».
+        if not results and lk_client.is_session_stub(html_text):
+            raise lk_client.SessionExpired(f"Session expired - поиск получателей {query!r}: ERR_MSG/login=no")
 
         if results:
             logging.info("Найдено %s получателей по запросу %r", len(results), query)
@@ -167,6 +170,8 @@ async def lk_search_recipients(message_api: DebuggableBonchAPI, query: str):
                 (html_text or "")[:400].replace("\n", " "),
             )
         return results
+    except lk_client.SessionExpired:
+        raise
     except Exception as e:
         logging.error(f"Ошибка при поиске получателей в ЛК: {type(e).__name__} {e}", exc_info=True)
         return []
@@ -199,11 +204,17 @@ async def lk_upload_file(message_api: DebuggableBonchAPI, filename: str, id: int
                 text = await response.text()
                 match = re.search(r'data\.idinfo = "(\d+)"', text)
                 if not match:
+                    # Заглушка входа: сессия мертва, файл НЕ загружен — повтор после
+                    # входа (fresh_call) дубль-файла не создаст.
+                    if lk_client.is_session_stub(text):
+                        raise lk_client.SessionExpired("Session expired - загрузка файла в ЛК: ERR_MSG/login=no")
                     logging.error("Не удалось извлечь idinfo из ответа при загрузке файла")
                     return 0
                 idinfo = match.group(1)
                 logging.info('Файл успешно загружен в ЛК, idinfo=%s', idinfo)
                 return int(idinfo)
+    except lk_client.SessionExpired:
+        raise
     except Exception as e:
         logging.error(f'Ошибка при загрузке файла в ЛК: {type(e).__name__} {e}', exc_info=True)
         return 0
@@ -219,6 +230,7 @@ async def lk_send_message(
     """
     Отправка сообщения в ЛК с использованием cookies уже авторизованного API.
     idinfo>0 — к сообщению прикрепляется ранее загруженный файл (lk_upload_file).
+    Мёртвая сессия — SessionExpired (повторный вход и повтор: fresh_call).
     """
     URL = 'https://lk.sut.ru/cabinet/project/cabinet/forms/message.php'
 
@@ -253,8 +265,15 @@ async def lk_send_message(
         if 'link_url' in text.lower() and 'undefined index' in text.lower():
             logging.warning('Сервер вернул предупреждение про link_url, но сообщение должно быть отправлено (adresat=%s)', recipient_id)
             return True
+        # Заглушка входа: сессия мертва, сообщение НЕ отправлено — повтор после
+        # входа (fresh_call) дубль не создаст. Таймауты и 5xx сюда не доходят:
+        # они могли и дойти до ЛК, поэтому остаются честным False без повтора.
+        if lk_client.is_session_stub(text):
+            raise lk_client.SessionExpired(f"Session expired - отправка сообщения (adresat={recipient_id}): ERR_MSG/login=no")
         logging.error('Ошибка при отправке сообщения в ЛК, ответ сервера: %r', text)
         return False
+    except lk_client.SessionExpired:
+        raise
     except Exception as e:
         logging.error(f'Ошибка при отправке сообщения в ЛК: {type(e).__name__} {e}', exc_info=True)
         return False

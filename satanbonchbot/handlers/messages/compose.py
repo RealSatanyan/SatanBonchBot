@@ -6,7 +6,9 @@
 _send_lk_message_from_state. Поведение хэндлеров не менялось.
 
 Разделяемое состояние сервиса сообщений (pending_lk_messages) читается/пишется
-модуль-квалифицированно через messages_service.*.
+модуль-квалифицированно через messages_service.*. Всё, что уходит в ЛК (поиск,
+загрузка вложения, отправка), идёт через lk_messages.fresh_call: мёртвая
+сессия — один повторный вход и один повтор.
 """
 
 import itertools
@@ -30,8 +32,8 @@ from satanbonchbot.keyboards import  (
     recipients_page_kb,
 )
 from satanbonchbot.db import  is_registered
+from satanbonchbot import lk_messages
 from satanbonchbot.lk_messages import  (
-    get_message_api,
     lk_search_recipients,
     lk_send_message,
     lk_upload_file,
@@ -48,6 +50,17 @@ router = Router()
 # человек попадает в оба списка результатов), и нажатие кнопки на первой, ещё
 # не устаревшей клавиатуре отправляло текст второго сообщения.
 _pending_lk_send_seq = itertools.count()
+
+
+async def _lk_send(user_id: int, **kwargs) -> bool:
+    """
+    Отправка сообщения в ЛК через fresh_call: мёртвая сессия — один повторный
+    вход и одна повторная отправка. Повторяется только SessionExpired — ЛК
+    вернул заглушку входа, ничего не ушло. Таймауты и 5xx lk_send_message сам
+    отдаёт как False, без повтора: письмо могло дойти, дубль хуже ошибки.
+    """
+    return bool(await lk_messages.fresh_call(
+        user_id, lambda api: lk_send_message(message_api=api, **kwargs)))
 
 
 @router.message(Command("send_lk"))
@@ -175,8 +188,7 @@ async def cmd_send_lk(message: types.Message, override_text: str = None):
                 return
 
         # Получаем API с авторизацией и cookies
-        message_api = await get_message_api(user_id)
-        if not message_api:
+        if not await lk_messages.get_message_api(user_id):
             await message.answer("❌ Не удалось авторизоваться в ЛК. Выполните /login и попробуйте снова.")
             return
 
@@ -185,13 +197,7 @@ async def cmd_send_lk(message: types.Message, override_text: str = None):
             recipient_id = int(recipient_raw)
             status_msg = await message.answer("⏳ Отправляю сообщение в ЛК по ID...")
 
-            ok = await lk_send_message(
-                message_api=message_api,
-                recipient_id=recipient_id,
-                title="",
-                message_text=text,
-                idinfo=0,
-            )
+            ok = await _lk_send(user_id, recipient_id=recipient_id, title="", message_text=text, idinfo=0)
 
             if ok:
                 await status_msg.edit_text(f"✅ Сообщение успешно отправлено в ЛК (id={recipient_id}).")
@@ -202,7 +208,10 @@ async def cmd_send_lk(message: types.Message, override_text: str = None):
         # Иначе ищем получателя по ФИО через subconto
         query = recipient_raw
         search_msg = await message.answer(f"⏳ Ищу получателя по запросу: {query!r}...")
-        results = await lk_search_recipients(message_api, query)
+        results = await lk_messages.fresh_call(user_id, lambda api: lk_search_recipients(api, query))
+        if results is None:  # сессия мертва, а войти заново не вышло
+            await search_msg.edit_text("❌ Не удалось авторизоваться в ЛК. Выполните /login и попробуйте снова.")
+            return
 
         if not results:
             await search_msg.edit_text(f"❌ Получатели по запросу {query!r} не найдены.")
@@ -214,13 +223,7 @@ async def cmd_send_lk(message: types.Message, override_text: str = None):
             label = results[0]["label"]
             await search_msg.edit_text(f"⏳ Найден получатель: {label}\nОтправляю сообщение...")
 
-            ok = await lk_send_message(
-                message_api=message_api,
-                recipient_id=recipient_id,
-                title="",
-                message_text=text,
-                idinfo=0,
-            )
+            ok = await _lk_send(user_id, recipient_id=recipient_id, title="", message_text=text, idinfo=0)
 
             if ok:
                 await search_msg.edit_text(f"✅ Сообщение успешно отправлено в ЛК получателю: {label}")
@@ -290,20 +293,13 @@ async def handle_lk_send_callback(callback_query: CallbackQuery):
         title = payload.get("title", "")
         label = payload.get("label", f"id={recipient_id}")
 
-        message_api = await get_message_api(user_id)
-        if not message_api:
+        if not await lk_messages.get_message_api(user_id):
             await callback_query.answer("❌ Ошибка авторизации в ЛК. Выполните /login.", show_alert=True)
             return
 
         await callback_query.answer("⏳ Отправляю сообщение...", show_alert=False)
 
-        ok = await lk_send_message(
-            message_api=message_api,
-            recipient_id=recipient_id,
-            title=title,
-            message_text=text,
-            idinfo=0,
-        )
+        ok = await _lk_send(user_id, recipient_id=recipient_id, title=title, message_text=text, idinfo=0)
 
         if ok:
             await callback_query.message.edit_text(f"✅ Сообщение успешно отправлено в ЛК получателю: {label}")
@@ -332,13 +328,8 @@ async def cb_msg_write(callback_query: CallbackQuery, state: FSMContext):
 
 async def start_recipient_pick(target_message: types.Message, user_id: int, query: str, state: FSMContext):
     """Ищет получателя: ID или единственный — сразу к тексту, несколько — список с прокруткой."""
-    message_api = await get_message_api(user_id)
-    if not message_api:
-        await state.clear()
-        await target_message.answer(
-            "❌ Не удалось войти в ЛК. Попробуй войти заново.",
-            reply_markup=login_prompt_kb(),
-        )
+    if not await lk_messages.get_message_api(user_id):
+        await _login_failed(target_message, state)
         return
 
     if query.isdigit():
@@ -351,7 +342,10 @@ async def start_recipient_pick(target_message: types.Message, user_id: int, quer
         return
 
     status = await target_message.answer(f"⏳ Ищу получателя «{query}»...")
-    results = await lk_search_recipients(message_api, query)
+    results = await lk_messages.fresh_call(user_id, lambda api: lk_search_recipients(api, query))
+    if results is None:  # сессия мертва, а войти заново не вышло
+        await _login_failed(target_message, state)
+        return
 
     if not results:
         await state.set_state(UIStates.write_recipient)
@@ -378,6 +372,15 @@ async def start_recipient_pick(target_message: types.Message, user_id: int, quer
         f"🔎 Нашёл {len(results)} получателей по запросу «{query}».\n"
         "Выбери нужного (или введи фамилию точнее):",
         reply_markup=recipients_page_kb(results, 0),
+    )
+
+
+async def _login_failed(target_message: types.Message, state: FSMContext) -> None:
+    """Войти в ЛК не вышло — диалог «Написать» сбрасывается, кнопка входа."""
+    await state.clear()
+    await target_message.answer(
+        "❌ Не удалось войти в ЛК. Попробуй войти заново.",
+        reply_markup=login_prompt_kb(),
     )
 
 
@@ -495,18 +498,14 @@ async def _send_lk_message_from_state(
             reply_markup=main_menu_kb(),
         )
         return
-    message_api = await get_message_api(user_id)
-    if not message_api:
+    if not await lk_messages.get_message_api(user_id):
         await target_message.answer(
             "❌ Не удалось войти в ЛК. Попробуй войти заново.",
             reply_markup=login_prompt_kb(),
         )
         return
     status = await target_message.answer(f"⏳ Отправляю сообщение: {recipient_label}...")
-    ok = await lk_send_message(
-        message_api=message_api, recipient_id=int(recipient_id),
-        title=title, message_text=text, idinfo=idinfo,
-    )
+    ok = await _lk_send(user_id, recipient_id=int(recipient_id), title=title, message_text=text, idinfo=idinfo)
     attach_note = f"\n📎 Вложение: {uploaded_name}" if (ok and idinfo and uploaded_name) else ""
     await status.edit_text(
         f"✅ Сообщение отправлено: {recipient_label}{attach_note}" if ok
@@ -541,13 +540,8 @@ async def fsm_write_file_attach(message: types.Message, state: FSMContext):
         )
         return
 
-    message_api = await get_message_api(user_id)
-    if not message_api:
-        await state.clear()
-        await message.answer(
-            "❌ Не удалось войти в ЛК. Попробуй войти заново.",
-            reply_markup=login_prompt_kb(),
-        )
+    if not await lk_messages.get_message_api(user_id):
+        await _login_failed(message, state)
         return
 
     status = await message.answer("⏳ Загружаю файл в ЛК...")
@@ -556,7 +550,9 @@ async def fsm_write_file_attach(message: types.Message, state: FSMContext):
     tmp_path = os.path.join(tmp_dir, os.path.basename(file_name) or "file")
     try:
         await message.bot.download(file_obj, destination=tmp_path)
-        idinfo = await lk_upload_file(message_api, tmp_path)
+        # fresh_call: мёртвая сессия — один повторный вход и повтор загрузки
+        # (только на SessionExpired: заглушка входа, файл не загружен).
+        idinfo = await lk_messages.fresh_call(user_id, lambda api: lk_upload_file(api, tmp_path)) or 0
     except Exception:
         logging.error("Ошибка при скачивании/загрузке вложения для %s", user_id, exc_info=True)
     finally:
