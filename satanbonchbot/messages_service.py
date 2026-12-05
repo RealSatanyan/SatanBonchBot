@@ -34,7 +34,7 @@ from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import BufferedInputFile, InlineKeyboardMarkup, InlineKeyboardButton
 
 from satanbonchbot.botcore import  bot
-from satanbonchbot.config import  LK_FILES_BACKFILL_USERS, LK_MESSAGE_POLL_MIN
+from satanbonchbot.config import  LK_FILES_BACKFILL_USERS, LK_MESSAGE_POLL_MIN, LK_MESSAGE_TEXT_USERS
 from satanbonchbot import db
 from satanbonchbot import lk_client
 from satanbonchbot import lk_messages
@@ -207,6 +207,40 @@ async def _notify_new_messages(user_id: int, new_messages: list) -> None:
         logging.warning("Не удалось отправить уведомление о сообщениях %s: %s", user_id, e)
 
 
+# Полный текст новых писем — для LK_MESSAGE_TEXT_USERS: преподы пишут задания,
+# даты и бригады в самом письме, шлюз владельца вынимает оттуда сроки.
+# Больше 10 за опрос — остальные одной строкой «…и ещё N — открой «✉️ Сообщения»».
+MESSAGE_TEXTS_PER_POLL = 10
+MESSAGE_TEXT_FAILED = "(текст не загрузился — открой «✉️ Сообщения»)"
+
+
+async def _send_new_message_texts(user_id: int, new_messages: list) -> None:
+    """
+    Вместо сводки — каждое новое письмо отдельным сообщением, старые первыми.
+    Шапка — контракт со шлюзом: первая строка ровно «✉️ Письмо из ЛК».
+
+    get_message отмечает письмо прочитанным в ЛК, поэтому открываем только те,
+    что шлём: не влезшие в MESSAGE_TEXTS_PER_POLL остаются непрочитанными.
+    """
+    oldest_first = new_messages[::-1]  # на странице новые сверху
+    for msg in oldest_first[:MESSAGE_TEXTS_PER_POLL]:
+        sender = _short_sender(msg.get('sender') or 'Неизвестно')
+        title = msg.get('title') or 'Без названия'
+        header = f"✉️ Письмо из ЛК\n📋 {_one_line(title)}\n👤 {_one_line(sender)} · {msg.get('date') or ''}"
+        try:
+            letter = await lk_messages.fresh_call(user_id, lambda api: api.get_message(msg['id']))
+        except Exception as e:
+            logging.warning("Текст письма %s для %s не загрузился: %s", msg['id'], user_id, e)
+            letter = None
+        body = parsers.message_html_to_text((letter or {}).get('annotation')).strip()
+        # Пустой ответ ({} при ошибке ЛК) или пустое письмо — та же шапка и строка-заглушка.
+        body = _clip(body, TELEGRAM_TEXT_MAX - len(header) - 2) if body else MESSAGE_TEXT_FAILED
+        await _send(bot.send_message, user_id, f"{header}\n\n{body}", disable_notification=False)
+    rest = len(oldest_first) - MESSAGE_TEXTS_PER_POLL
+    if rest > 0:
+        await _send(bot.send_message, user_id, f"…и ещё {rest} — открой «✉️ Сообщения»")
+
+
 async def check_new_messages_for_user(user_id: int) -> int:
     """
     Опрашивает 1-ю страницу входящих ЛК пользователя и уведомляет о новых
@@ -217,6 +251,9 @@ async def check_new_messages_for_user(user_id: int) -> int:
 
     Уважает тумблер B.1: если пользователь отключил уведомления о сообщениях,
     ЛК не опрашиваем вовсе — ни пуша, ни лишнего запроса (антибот).
+
+    Пользователям из LK_MESSAGE_TEXT_USERS вместо сводки — полный текст каждого
+    письма (_send_new_message_texts); вложения в обоих случаях идут после.
     """
     if not db.get_notify_messages_enabled(user_id):
         return 0
@@ -247,7 +284,10 @@ async def check_new_messages_for_user(user_id: int) -> int:
         new_messages = messages
 
     db.set_last_seen_message_id(user_id, newest_id)
-    await _notify_new_messages(user_id, new_messages)
+    if user_id in LK_MESSAGE_TEXT_USERS:
+        await _send_new_message_texts(user_id, new_messages)
+    else:
+        await _notify_new_messages(user_id, new_messages)
     await _send_new_message_files(user_id, new_messages)
     return len(new_messages)
 

@@ -18,16 +18,27 @@ class _FakeBot:
         self.sent = []
 
     async def send_message(self, chat_id, text, **kwargs):
-        self.sent.append({'chat_id': chat_id, 'text': text})
+        self.sent.append({'chat_id': chat_id, 'text': text, **kwargs})
 
     async def send_document(self, chat_id, document, **kwargs):
         self.sent.append({'chat_id': chat_id, 'filename': document.filename, **kwargs})
 
 
 class _FakeApi:
-    def __init__(self, messages, broken_urls=()):
+    """letters — {id письма: ответ get_message (dict) | исключение}; opened — какие письма открывали."""
+
+    def __init__(self, messages, broken_urls=(), letters=None):
         self._messages = messages
         self._broken_urls = set(broken_urls)
+        self._letters = letters or {}
+        self.opened = []
+
+    async def get_message(self, message_id):
+        self.opened.append(message_id)
+        letter = self._letters.get(message_id, {})
+        if isinstance(letter, BaseException):
+            raise letter
+        return letter
 
     async def get_messages_page(self, page=1):
         return {'messages': self._messages, 'total_pages': 1}
@@ -51,13 +62,16 @@ def _msg_with_files(msg_id, when, files, sender="Деканат (каф. ИБ)",
     }
 
 
-def _patch(monkeypatch, messages, broken_urls=()):
-    """Замокать get_message_api, bot и паузы; вернуть фейковый bot для проверок."""
+def _patch(monkeypatch, messages, broken_urls=(), letters=None):
+    """Замокать get_message_api, bot и паузы; вернуть фейковый bot для проверок
+    (fake_bot.api — фейковый клиент ЛК)."""
     fake_bot = _FakeBot()
+    fake_bot.api = _FakeApi(messages, broken_urls, letters)
     monkeypatch.setattr(messages_service, "bot", fake_bot)
+    monkeypatch.setattr(messages_service, "LK_MESSAGE_TEXT_USERS", set())
 
     async def fake_get_message_api(user_id):
-        return _FakeApi(messages, broken_urls) if messages is not None else None
+        return fake_bot.api if messages is not None else None
 
     async def no_sleep(seconds):
         pass
@@ -299,13 +313,115 @@ def _seven_new_messages():
     ]
 
 
-def test_summary_text_is_exact(monkeypatch, temp_db):
-    """Сводка — точный текст: для тех, кому не шлём полные тексты писем, она не меняется."""
+def test_unlisted_user_keeps_exact_summary_and_letters_stay_unopened(monkeypatch, temp_db):
+    """Кого нет в LK_MESSAGE_TEXT_USERS — прежняя сводка до символа, а письма
+    не открываются: get_message отметил бы их прочитанными в ЛК."""
     from satanbonchbot import db
     _add_user(temp_db, 1)
     db.set_last_seen_message_id(1, "m1")
-    fake_bot = _patch(monkeypatch, _seven_new_messages())
+    fake_bot = _patch(monkeypatch, _seven_new_messages(),
+                      letters={f"m{n}": {"annotation": "текст"} for n in range(2, 9)})
+    monkeypatch.setattr(messages_service, "LK_MESSAGE_TEXT_USERS", {2})
 
     assert asyncio.run(check_new_messages_for_user(1)) == 7
 
     assert fake_bot.sent == [{'chat_id': 1, 'text': SUMMARY_7}]
+    assert fake_bot.api.opened == []
+
+
+# --- полный текст новых писем (LK_MESSAGE_TEXT_USERS) -----------------------------
+
+FALLBACK = "(текст не загрузился — открой «✉️ Сообщения»)"
+
+
+def test_listed_user_gets_full_texts_oldest_first_then_files(monkeypatch, temp_db):
+    from satanbonchbot import db
+    _add_user(temp_db, 1)
+    db.set_last_seen_message_id(1, "m1")
+    fake_bot = _patch(monkeypatch, [
+        _msg_with_files("m3", "05.12.2026 10:00", ["Задание.pdf"], title="Лабораторная №3",
+                        sender="Петров Пётр Петрович (каф. ИБ)"),
+        _msg_with_files("m2", "04.12.2026 18:30", [], title="Перенос пары", sender="Деканат"),
+        _msg("m1"),
+    ], letters={
+        "m3": {"name": "Лабораторная №3", "annotation": "<p>Сдать до 12.12</p>\nБригады: 1&ndash;4"},
+        "m2": {"name": "Перенос пары", "annotation": "Пара 08.12 переносится на 10.12."},
+    })
+    monkeypatch.setattr(messages_service, "LK_MESSAGE_TEXT_USERS", {1})
+
+    assert asyncio.run(check_new_messages_for_user(1)) == 2
+
+    assert fake_bot.sent == [
+        {'chat_id': 1, 'disable_notification': False,
+         'text': "✉️ Письмо из ЛК\n📋 Перенос пары\n👤 Деканат · 04.12.2026 18:30\n\n"
+                 "Пара 08.12 переносится на 10.12."},
+        {'chat_id': 1, 'disable_notification': False,
+         'text': "✉️ Письмо из ЛК\n📋 Лабораторная №3\n👤 Петров Пётр Петрович · 05.12.2026 10:00\n\n"
+                 "Сдать до 12.12\nБригады: 1–4"},
+        # Вложения — как раньше, после текстов.
+        {'chat_id': 1, 'filename': "Задание.pdf", 'disable_notification': False,
+         'caption': "✉️ Лабораторная №3\n👤 Петров Пётр Петрович · 05.12.2026"},
+    ]
+    assert fake_bot.api.opened == ["m2", "m3"]
+
+
+def test_listed_user_texts_capped_at_ten_then_closing_line(monkeypatch, temp_db):
+    from satanbonchbot import db
+    _add_user(temp_db, 1)
+    db.set_last_seen_message_id(1, "m0")
+    # 12 новых над последним виденным m0: m12 — новое, m1 — старое.
+    letters = [_msg_with_files(f"m{n}", "05.12.2026 10:00", [], title=f"Письмо {n}") for n in range(12, 0, -1)]
+    fake_bot = _patch(monkeypatch, [*letters, _msg("m0")],
+                      letters={f"m{n}": {"annotation": f"Текст {n}"} for n in range(1, 13)})
+    monkeypatch.setattr(messages_service, "LK_MESSAGE_TEXT_USERS", {1})
+
+    assert asyncio.run(check_new_messages_for_user(1)) == 12
+
+    texts = [s['text'] for s in fake_bot.sent]
+    assert messages_service.MESSAGE_TEXTS_PER_POLL == 10
+    assert [t.split("\n")[1] for t in texts[:-1]] == [f"📋 Письмо {n}" for n in range(1, 11)]
+    assert texts[-1] == "…и ещё 2 — открой «✉️ Сообщения»"
+    # Оставшиеся два не открывали — в ЛК они остаются непрочитанными.
+    assert fake_bot.api.opened == [f"m{n}" for n in range(1, 11)]
+
+
+def test_listed_user_failed_or_empty_text_gives_fallback_line(monkeypatch, temp_db):
+    from satanbonchbot import db
+    _add_user(temp_db, 1)
+    db.set_last_seen_message_id(1, "m1")
+    fake_bot = _patch(monkeypatch, [
+        _msg_with_files("m5", "05.12.2026 10:00", [], title="Пустой текст"),
+        _msg_with_files("m4", "05.12.2026 09:00", [], title="Сбой сети"),
+        _msg_with_files("m3", "05.12.2026 08:00", [], title="Ошибка ЛК"),
+        _msg_with_files("m2", "05.12.2026 07:00", [], title="Одни теги"),
+        _msg("m1"),
+    ], letters={
+        "m5": {"name": "Пустой текст", "annotation": ""},
+        "m4": ConnectionError("сеть недоступна"),
+        "m3": {},  # get_message сам глотает HTTP-ошибку и отдаёт {}
+        "m2": {"annotation": "<p> </p>"},
+    })
+    monkeypatch.setattr(messages_service, "LK_MESSAGE_TEXT_USERS", {1})
+
+    asyncio.run(check_new_messages_for_user(1))
+
+    assert [s['text'] for s in fake_bot.sent] == [
+        f"✉️ Письмо из ЛК\n📋 {title}\n👤 Деканат · 05.12.2026 {hm}\n\n{FALLBACK}"
+        for title, hm in [("Одни теги", "07:00"), ("Ошибка ЛК", "08:00"),
+                          ("Сбой сети", "09:00"), ("Пустой текст", "10:00")]
+    ]
+
+
+def test_listed_user_long_text_clipped_to_telegram_limit(monkeypatch, temp_db):
+    from satanbonchbot import db
+    _add_user(temp_db, 1)
+    db.set_last_seen_message_id(1, "m1")
+    fake_bot = _patch(monkeypatch, [_msg_with_files("m2", "05.12.2026 10:00", []), _msg("m1")],
+                      letters={"m2": {"annotation": "а" * 5000}})
+    monkeypatch.setattr(messages_service, "LK_MESSAGE_TEXT_USERS", {1})
+
+    asyncio.run(check_new_messages_for_user(1))
+
+    text = fake_bot.sent[0]['text']
+    assert len(text) == messages_service.TELEGRAM_TEXT_MAX
+    assert text.endswith("а…")

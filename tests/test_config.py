@@ -89,3 +89,21 @@ def test_lk_files_backfill_users_parsed_from_env(monkeypatch):
     finally:
         monkeypatch.delenv("LK_FILES_BACKFILL_USERS", raising=False)
         importlib.reload(config)
+
+
+# --- LK_MESSAGE_TEXT_USERS --------------------------------------------------
+
+def test_lk_message_text_users_parsed_from_env(monkeypatch):
+    """Список Telegram id через запятую; пусто — полные тексты писем выключены."""
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **kw: None)
+    try:
+        monkeypatch.setenv("LK_MESSAGE_TEXT_USERS", "333,мусор, 444")
+        importlib.reload(config)
+        assert config.LK_MESSAGE_TEXT_USERS == {333, 444}
+
+        monkeypatch.setenv("LK_MESSAGE_TEXT_USERS", "")
+        importlib.reload(config)
+        assert config.LK_MESSAGE_TEXT_USERS == set()
+    finally:
+        monkeypatch.delenv("LK_MESSAGE_TEXT_USERS", raising=False)
+        importlib.reload(config)
