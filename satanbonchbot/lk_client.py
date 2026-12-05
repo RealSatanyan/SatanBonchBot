@@ -48,6 +48,8 @@ from satanbonchbot.monitoring import  _note_parser_failure
 __all__ = [
     "DebuggableBonchAPI",
     "SessionExpired",
+    "FileTooLarge",
+    "LK_FILE_MAX_BYTES",
     "save_debug_dump",
     "get_timetable_api",
     "TimetableBonchAPI",
@@ -142,6 +144,20 @@ class SessionExpired(ValueError):
     (`except ValueError` + поиск строки в цикле автоотметки и хэндлерах)
     работают без изменений.
     """
+
+
+# Bot API принимает в sendDocument файлы до 50 МБ — больше незачем и скачивать.
+LK_FILE_MAX_BYTES = 50 * 1024 * 1024
+
+# Заглушка мёртвой сессии вместо файла: та же, что вместо страниц, в любой из
+# двух кодировок (страницы ЛК — в cp1251).
+_SESSION_STUB_MARKERS = (b"login=no", ERR_MSG.encode("cp1251"), ERR_MSG.encode("utf-8"))
+
+GROUP_FILES_URL = 'https://lk.sut.ru/cabinet/project/cabinet/forms/files_group_pr.php'
+
+
+class FileTooLarge(Exception):
+    """Файл ЛК больше LK_FILE_MAX_BYTES — Telegram его не примет."""
 
 
 class DebuggableBonchAPI(BonchAPI):
@@ -665,6 +681,56 @@ class DebuggableBonchAPI(BonchAPI):
         except Exception as e:
             logging.error('Ошибка при получении страницы %s сообщений: %s', page, e, exc_info=True)
             return empty
+
+    async def get_group_files_page(self, page: int = 1) -> str:
+        """
+        HTML одной страницы «Файлов группы» ЛК (20 записей, новые сверху;
+        разбор — parsers.parse_group_files / parse_total_group_files_pages).
+
+        HTTP >= 400 — LKUnavailable. Мёртвая сессия, как и у message.php,
+        отдаёт вместо списка ERR_MSG или <script> с редиректом на login=no —
+        SessionExpired (повторный вход: lk_messages.fresh_call).
+        """
+        page_url = GROUP_FILES_URL if page <= 1 else f'{GROUP_FILES_URL}?page={page}'
+        headers = {**BROWSER_HEADERS, 'Referer': 'https://lk.sut.ru/cabinet/'}
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(40), trust_env=True, headers=BROWSER_HEADERS, connector=aiohttp.TCPConnector(force_close=True)) as session:
+            status, text = await _lk_fetch(session, "GET", page_url, cookies=self.cookies, headers=headers)
+        if status >= 400:
+            raise LKUnavailable(f"ЛК ответил {status} на files_group_pr.php (страница {page})")
+        # Как у message.php: заглушку ищем только на странице без записей —
+        # тема или текст записи сами могут содержать ссылку с login=no.
+        if not parsers.parse_group_files(text) and ("login=no" in text or text.strip() == ERR_MSG):
+            raise SessionExpired(f"Session expired - files_group_pr.php (страница {page}): ERR_MSG/login=no")
+        return text
+
+    async def download_lk_file(self, url: str) -> bytes:
+        """
+        Скачивает файл ЛК по ссылке из списка (вложение письма или записи
+        «Файлов группы»). Письмо при этом не открывается — прочитанным в ЛК
+        оно не становится.
+
+        Читает не больше LK_FILE_MAX_BYTES, файл больше — FileTooLarge;
+        HTTP >= 400 — LKUnavailable; заглушка мёртвой сессии вместо файла —
+        SessionExpired. Без _lk_fetch: тот читает тело целиком и как текст.
+        """
+        headers = {**BROWSER_HEADERS, 'Referer': 'https://lk.sut.ru/cabinet/'}
+        # Не 40 с, как у страниц: до 50 МБ через прокси. sock_read ловит
+        # зависшую передачу, total — общий потолок.
+        timeout = aiohttp.ClientTimeout(total=300, sock_read=60)
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=True, headers=BROWSER_HEADERS, connector=aiohttp.TCPConnector(force_close=True)) as session:
+            async with session.get(url, cookies=self.cookies, headers=headers, proxy=None) as response:
+                if response.status >= 400:
+                    raise LKUnavailable(f"ЛК ответил {response.status} на файл {url}")
+                if (response.content_length or 0) > LK_FILE_MAX_BYTES:
+                    raise FileTooLarge(f"{response.content_length} байт: {url}")
+                data = bytearray()
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    data += chunk
+                    if len(data) > LK_FILE_MAX_BYTES:
+                        raise FileTooLarge(f"больше {LK_FILE_MAX_BYTES} байт: {url}")
+        if any(marker in data for marker in _SESSION_STUB_MARKERS):
+            raise SessionExpired(f"Session expired - файл ЛК {url}: ERR_MSG/login=no")
+        return bytes(data)
 
     async def get_message(self, message_id: str) -> dict:
         """Получить конкретное сообщение ЛК по ID (клиент уже авторизован)."""

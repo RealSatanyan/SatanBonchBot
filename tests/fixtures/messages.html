@@ -1,27 +1,32 @@
-<!-- Синтетическая фикстура: страница message.php (lk.sut.ru) — входящие.
-     Таблица id="mytable", строки id="tr_<message_id>", 4 ячейки:
-     дата / тема (после img) / файлы / отправитель. style font-weight:bold = непрочитано. -->
+<!-- Синтетическая фикстура: страница message.php?type=in (lk.sut.ru) — входящие.
+     Таблица id="mytable", строки id="tr_<message_id>", 5 ячеек: дата
+     («ДД-ММ-ГГГГ <small>ЧЧ:ММ:СС</small>») / тема (после img) / файлы / отправитель /
+     чекбокс. style font-weight: bold = непрочитано. Ссылка на файл —
+     /cabinet/ini/subconto/sendto/101/<message_id>/<имя>, её текст — настоящее имя файла. -->
 <html>
 <body>
 <table id="mytable">
-  <tr id="header"><td>Дата</td><td>Тема</td><td>Файлы</td><td>Отправитель</td></tr>
-  <tr id="tr_3737509" style="font-weight: bold">
-    <td>18.05.2026</td>
+  <tr id="header"><td>Дата</td><td>Тема</td><td>Файлы</td><td>Отправитель</td><td></td></tr>
+  <tr id="tr_3737509" style="font-weight: bold !important;">
+    <td>18-05-2026 <small>09:15:00</small></td>
     <td><img src="new.png"/>Важное объявление о сессии</td>
-    <td><a href="/files/doc1.pdf">Расписание.pdf</a></td>
+    <td><a href="/cabinet/ini/subconto/sendto/101/3737509/Raspisanie" target="_blank">Расписание сессии.pdf</a><br><a href="https://lk.sut.ru/cabinet/ini/subconto/sendto/101/3737509/Prilozhenie" target="_blank">Приложение.docx</a></td>
     <td>Деканат ИКСС</td>
+    <td><input type="checkbox" name="mes[]" value="3737509"></td>
   </tr>
   <tr id="tr_3737510">
-    <td>17.05.2026</td>
+    <td>17-05-2026 <small>18:40:12</small></td>
     <td><img src="read.png"/>Напоминание</td>
     <td></td>
     <td>Иванов И.И.</td>
+    <td><input type="checkbox" name="mes[]" value="3737510"></td>
   </tr>
   <tr id="tr_3737511">
-    <td>16.05.2026</td>
+    <td>16-05-2026 <small>08:00:00</small></td>
     <td><img src="read.png"/></td>
     <td></td>
     <td></td>
+    <td><input type="checkbox" name="mes[]" value="3737511"></td>
   </tr>
 </table>
 </body>

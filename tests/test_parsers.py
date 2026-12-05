@@ -309,11 +309,34 @@ def test_parse_message_rows_unread_message_fields(load_fixture):
     messages = parsers.parse_message_rows(load_fixture("messages.html"))
     unread = next(m for m in messages if m["id"] == "3737509")
     assert unread["title"] == "Важное объявление о сессии"
-    assert unread["date"] == "18.05.2026"
     assert unread["sender"] == "Деканат ИКСС"
     assert unread["is_unread"] is True
     assert unread["has_files"] is True
-    assert unread["files"] == [{"name": "Расписание.pdf", "url": "/files/doc1.pdf"}]
+
+
+def test_parse_message_rows_date_with_time_from_small(load_fixture):
+    """ЛК пишет дату как «18-05-2026 <small>09:15:00</small>» — раньше get_text
+    склеивал её в «18-05-202609:15:00»."""
+    messages = parsers.parse_message_rows(load_fixture("messages.html"))
+    assert [m["date"] for m in messages] == ["18.05.2026 09:15", "17.05.2026 18:40", "16.05.2026 08:00"]
+
+
+def test_parse_message_rows_date_without_time_kept():
+    html = '<table id="mytable"><tr id="tr_1"><td>18.05.2026</td><td>Т</td><td></td><td>О</td></tr></table>'
+    assert parsers.parse_message_rows(html)[0]["date"] == "18.05.2026"
+
+
+def test_parse_message_rows_files_have_names_and_absolute_urls(load_fixture):
+    """Имя файла — текст ссылки, URL — абсолютный: по нему файл скачивается,
+    не открывая письмо (открытие отметило бы его прочитанным)."""
+    messages = parsers.parse_message_rows(load_fixture("messages.html"))
+    unread = next(m for m in messages if m["id"] == "3737509")
+    assert unread["files"] == [
+        {"name": "Расписание сессии.pdf",
+         "url": "https://lk.sut.ru/cabinet/ini/subconto/sendto/101/3737509/Raspisanie"},
+        {"name": "Приложение.docx",
+         "url": "https://lk.sut.ru/cabinet/ini/subconto/sendto/101/3737509/Prilozhenie"},
+    ]
 
 
 def test_parse_message_rows_read_message_without_files(load_fixture):
@@ -352,6 +375,67 @@ def test_parse_total_pages_no_pagination_returns_one():
 def test_parse_total_pages_single_page_fixture(load_fixture):
     # В фикстуре messages.html нет блока пагинации — значит одна страница.
     assert parsers.parse_total_message_pages(load_fixture("messages.html")) == 1
+
+
+# --- parse_group_files («Файлы группы») ---------------------------------------
+
+def test_parse_group_files_ids_newest_first_skipping_reply_rows(load_fixture):
+    items = parsers.parse_group_files(load_fixture("group_files.html"))
+    # Строки с формой ответа и шапка из <th> в результат не попадают.
+    assert [i["id"] for i in items] == [5000203, 5000150, 5000101]
+
+
+def test_parse_group_files_item_fields(load_fixture):
+    item = parsers.parse_group_files(load_fixture("group_files.html"))[0]
+    assert item["sender"] == "Петров Пётр Петрович"
+    assert item["date"] == "23.11.2026 17:09"
+    assert item["subject"] == "Основы схемотехники. Методичка к лабораторной"
+    # <br> — перенос строки, переносы и отступы исходника — нет.
+    assert item["text"] == "Добрый день!\nМетодичка к лабораторной №3 во вложении."
+
+
+def test_parse_group_files_files_named_by_link_text(load_fixture):
+    items = parsers.parse_group_files(load_fixture("group_files.html"))
+    assert items[0]["files"] == [
+        {"name": "Методичка_к_лабораторной_3.pdf",
+         "url": "https://lk.sut.ru/cabinet/ini/subconto/sendto/101/5000203/Metodichka_k_lab"},
+        {"name": "Пример отчёта.docx",
+         "url": "https://lk.sut.ru/cabinet/ini/subconto/sendto/101/5000203/Primer"},
+    ]
+    assert [len(i["files"]) for i in items] == [2, 1, 3]
+
+
+def test_parse_group_files_unread_by_bold_row(load_fixture):
+    items = parsers.parse_group_files(load_fixture("group_files.html"))
+    assert [i["unread"] for i in items] == [True, False, False]
+
+
+def test_parse_group_files_dash_means_no_text(load_fixture):
+    items = parsers.parse_group_files(load_fixture("group_files.html"))
+    assert items[1]["text"] == ""
+    assert items[2]["text"] == "Задачи к контрольной"
+
+
+def test_parse_group_files_relative_link_made_absolute():
+    html = ('<table><tr id="tr_7"><td>1</td><td>О</td><td>01-12-2026 <small>10:00:00</small></td>'
+            '<td>Т</td><td>-</td><td><a href="/cabinet/ini/subconto/sendto/101/7/f">f.pdf</a></td>'
+            '<td></td><td>Ответить</td></tr></table>')
+    assert parsers.parse_group_files(html)[0]["files"] == [
+        {"name": "f.pdf", "url": "https://lk.sut.ru/cabinet/ini/subconto/sendto/101/7/f"}]
+
+
+def test_parse_group_files_no_rows_returns_empty():
+    assert parsers.parse_group_files("") == []
+    assert parsers.parse_group_files('<script>location.href="/index.php?login=no";</script>') == []
+
+
+def test_parse_total_group_files_pages_from_pager(load_fixture):
+    assert parsers.parse_total_group_files_pages(load_fixture("group_files.html")) == 3
+
+
+def test_parse_total_group_files_pages_without_pager_is_one():
+    assert parsers.parse_total_group_files_pages("<table></table>") == 1
+    assert parsers.parse_total_group_files_pages("") == 1
 
 
 # --- parse_recipients --------------------------------------------------------

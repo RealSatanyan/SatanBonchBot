@@ -14,8 +14,9 @@ import logging
 import re
 import sys
 from datetime import date, datetime, timedelta
+from urllib.parse import urljoin
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 
 
 def intern_strings(obj: dict) -> dict:
@@ -381,6 +382,44 @@ def parse_timetable_table(html: str, group_name: str, first_day: datetime):
     return sorted(timetable_data, key=lambda x: (x['Номер недели'], x['Номер дня недели']))
 
 
+# --- lk.sut.ru: общие ячейки списков (входящие, «Файлы группы») -------------
+
+# Страницы списков лежат в forms/ — от него достраиваются относительные ссылки.
+LK_FORMS_URL = 'https://lk.sut.ru/cabinet/project/cabinet/forms/'
+
+_LK_DATE_RE = re.compile(r'(\d{2})[-.](\d{2})[-.](\d{4})(?:\D+(\d{2}):(\d{2}))?')
+
+
+def _lk_datetime(cell) -> str:
+    """«23-11-2026 <small>17:09:33</small>» → «23.11.2026 17:09»; без времени — «ДД.ММ.ГГГГ»."""
+    text = cell.get_text(' ', strip=True)
+    m = _LK_DATE_RE.search(text)
+    if not m:
+        return text
+    day, month, year, hours, minutes = m.groups()
+    return f'{day}.{month}.{year}' + (f' {hours}:{minutes}' if hours else '')
+
+
+def _file_links(cell) -> list:
+    """Ссылки на файлы в ячейке: [{'name': текст ссылки (имя с расширением), 'url': абсолютный}]."""
+    return [
+        {'name': a.get_text(strip=True), 'url': urljoin(LK_FORMS_URL, a['href'])}
+        for a in cell.find_all('a', href=True)
+        if a.get_text(strip=True)
+    ]
+
+
+def _multiline_text(cell) -> str:
+    """Текст ячейки: <br> — перенос строки, прочие пробелы и переносы исходника схлопываются."""
+    raw = ''.join(
+        '\n' if node.name == 'br' else str(node)
+        for node in cell.descendants
+        if node.name == 'br' or type(node) is NavigableString
+    )
+    lines = (' '.join(line.split()) for line in raw.split('\n'))
+    return '\n'.join(line for line in lines if line)
+
+
 # --- lk.sut.ru message.php: список входящих сообщений ------------------------
 
 def parse_message_rows(page_html: str) -> list:
@@ -406,7 +445,7 @@ def parse_message_rows(page_html: str) -> list:
             if len(cells) < 4:
                 continue
 
-            date_text = cells[0].get_text(strip=True)
+            date_text = _lk_datetime(cells[0])
 
             # stripped_strings даёт все текстовые узлы, игнорируя теги (в т.ч. img).
             filtered_parts = [
@@ -416,11 +455,7 @@ def parse_message_rows(page_html: str) -> list:
             ]
             title = ' '.join(filtered_parts).strip() or 'Без названия'
 
-            files = []
-            for file_link in cells[2].find_all('a', href=True):
-                file_name = file_link.get_text(strip=True)
-                if file_name:
-                    files.append({'name': file_name, 'url': file_link.get('href', '')})
+            files = _file_links(cells[2])
 
             sender = cells[3].get_text(strip=True) or 'Неизвестно'
 
@@ -474,6 +509,45 @@ def parse_total_message_pages(html: str) -> int:
         return max(1, (total_items + 19) // 20)
 
     return 1
+
+
+# --- lk.sut.ru files_group_pr.php: «Файлы группы» ----------------------------
+
+def parse_group_files(page_html: str) -> list:
+    """
+    Разбирает одну страницу «Файлов группы» (20 записей, новые сверху).
+
+    Запись — строка id="tr_<id>" из 8 <td>: № / отправитель / дата / тема /
+    сообщение («-», если его нет) / файлы / пусто / «Ответить». Шапка из <th>
+    и строки с формой ответа под каждой записью отсеиваются.
+    Возвращает [{'id': int, 'sender', 'date': 'ДД.ММ.ГГГГ ЧЧ:ММ', 'subject',
+    'text', 'files': [{'name', 'url'}], 'unread': bool}]; записей нет — [].
+    """
+    soup = BeautifulSoup(page_html or '', 'html.parser')
+    items = []
+    for row in soup.find_all('tr', id=re.compile(r'^tr_\d+$')):
+        cells = row.find_all('td', recursive=False)
+        if len(cells) < 6:
+            continue
+        text = _multiline_text(cells[4])
+        items.append({
+            'id': int(row['id'][3:]),
+            'sender': cells[1].get_text(' ', strip=True) or 'Неизвестно',
+            'date': _lk_datetime(cells[2]),
+            'subject': cells[3].get_text(' ', strip=True) or 'Без темы',
+            'text': '' if text == '-' else text,
+            'files': _file_links(cells[5]),
+            # Непрочитанная запись — жирная строка.
+            'unread': bool(re.search(r'font-weight:\s*bold', row.get('style', ''))),
+        })
+    return items
+
+
+def parse_total_group_files_pages(page_html: str) -> int:
+    """Страниц «Файлов группы» — наибольший N в ссылках пейджера
+    openpage('files_group_pr.php?page=N'); пейджера нет — 1."""
+    pages = re.findall(r'files_group_pr\.php\?page=(\d+)', page_html or '')
+    return max([1, *map(int, pages)])
 
 
 # --- lk.sut.ru subconto/search.php: получатели по ФИО ------------------------

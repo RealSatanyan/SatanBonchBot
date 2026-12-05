@@ -1,0 +1,55 @@
+<!-- Синтетическая фикстура: страница files_group_pr.php (lk.sut.ru) — «Файлы группы».
+     Имена, id и тексты выдуманы. Список — в последней <table>: шапка из <th>, затем
+     на каждую запись строка id="tr_<id>" из 8 <td> (№ / отправитель / дата
+     «ДД-ММ-ГГГГ <small>ЧЧ:ММ:СС</small>» / тема / сообщение или «-» / файлы / пусто /
+     «Ответить») и следом строка с формой ответа. style font-weight: bold = непрочитано.
+     Текст ссылки на файл — настоящее имя с расширением, последний сегмент URL
+     бывает обрезан. Пейджер — openpage('files_group_pr.php?page=N'). -->
+<html>
+<body>
+<table><tr><td>Файлы группы</td></tr></table>
+<center>
+  <a onclick="openpage('files_group_pr.php?page=1')"><b> 1 </b></a>
+  <a onclick="openpage('files_group_pr.php?page=2')"> 2 </a>
+  <a onclick="openpage('files_group_pr.php?page=3')"> 3 </a>
+  <a onclick="openpage('files_group_pr.php?page=2')"> Следующая </a>
+</center>
+<table>
+  <tr><th></th><th>Отправитель</th><th>Дата</th><th>Тема</th><th>Сообщение</th><th>Файлы</th></tr>
+  <tr id="tr_5000203" style="font-weight: bold;" onclick="tr_click(5000203);">
+    <td>1</td>
+    <td>Петров Пётр Петрович</td>
+    <td>23-11-2026 <small>17:09:33</small></td>
+    <td>Основы схемотехники. Методичка к лабораторной</td>
+    <td>Добрый день!<br>
+      Методичка к лабораторной <b>№3</b> во вложении.</td>
+    <td><a href="https://lk.sut.ru/cabinet/ini/subconto/sendto/101/5000203/Metodichka_k_lab" target="_blank">Методичка_к_лабораторной_3.pdf</a><br><a href="https://lk.sut.ru/cabinet/ini/subconto/sendto/101/5000203/Primer" target="_blank">Пример отчёта.docx</a></td>
+    <td></td>
+    <td><a onclick="otvet(5000203);">Ответить</a></td>
+  </tr>
+  <tr><td></td><td><span id="history_list_5000203"></span><br><div id="otvet_5000203" style="display: none;"><form enctype="multipart/form-data"><input type="file" name="userfile"><br><textarea name="mes_otvet"></textarea></form></div></td></tr>
+  <tr id="tr_5000150" onclick="tr_click(5000150);">
+    <td>2</td>
+    <td>Сидорова Анна Викторовна</td>
+    <td>20-11-2026 <small>09:05:00</small></td>
+    <td>Защита информации</td>
+    <td>-</td>
+    <td><a href="https://lk.sut.ru/cabinet/ini/subconto/sendto/101/5000150/Zadanie" target="_blank">Задание.pdf</a></td>
+    <td></td>
+    <td><a onclick="otvet(5000150);">Ответить</a></td>
+  </tr>
+  <tr><td></td><td><span id="history_list_5000150"></span><br><div id="otvet_5000150" style="display: none;"><form enctype="multipart/form-data"><input type="file" name="userfile"><br><textarea name="mes_otvet"></textarea></form></div></td></tr>
+  <tr id="tr_5000101" onclick="tr_click(5000101);">
+    <td>3</td>
+    <td>Кузнецов Олег Игоревич</td>
+    <td>18-11-2026 <small>12:30:00</small></td>
+    <td>Физика</td>
+    <td>Задачи к контрольной</td>
+    <td><a href="https://lk.sut.ru/cabinet/ini/subconto/sendto/101/5000101/Zadachi_1" target="_blank">Задачи_вариант_1.pdf</a><br><a href="https://lk.sut.ru/cabinet/ini/subconto/sendto/101/5000101/Zadachi_2" target="_blank">Задачи_вариант_2.pdf</a><br><a href="https://lk.sut.ru/cabinet/ini/subconto/sendto/101/5000101/Formuly" target="_blank">Формулы.xlsx</a></td>
+    <td></td>
+    <td><a onclick="otvet(5000101);">Ответить</a></td>
+  </tr>
+  <tr><td></td><td><span id="history_list_5000101"></span><br><div id="otvet_5000101" style="display: none;"><form enctype="multipart/form-data"><input type="file" name="userfile"><br><textarea name="mes_otvet"></textarea></form></div></td></tr>
+</table>
+</body>
+</html>

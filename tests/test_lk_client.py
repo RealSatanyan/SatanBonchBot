@@ -501,6 +501,7 @@ class _ScriptedSession:
     def __init__(self, steps):
         self._steps = list(steps)
         self.calls = 0
+        self.urls = []
 
     async def __aenter__(self):
         return self
@@ -510,6 +511,7 @@ class _ScriptedSession:
 
     def _next(self, url, **kwargs):
         self.calls += 1
+        self.urls.append(url)
         step = self._steps.pop(0)
         if isinstance(step, BaseException):
             raise step
@@ -713,3 +715,156 @@ def test_lk_send_message_does_not_retry_ambiguous_failure(monkeypatch):
 
     assert asyncio.run(scenario()) is False
     assert sink[0].calls == 1  # ровно одна попытка — дубль не создаётся
+
+
+# --- «Файлы группы»: страница списка -----------------------------------------
+
+_GROUP_FILES_URL = "https://lk.sut.ru/cabinet/project/cabinet/forms/files_group_pr.php"
+
+
+def _get_group_files_page(monkeypatch, response, page=1):
+    """Грузит страницу «Файлов группы» через заглушку; возвращает (html, URL запросов)."""
+    monkeypatch.setattr(lk_client, "_LK_RETRY_BACKOFF_SEC", 0)
+    sink = []
+    _patch_session(monkeypatch, _scripted_session_cls([response], sink))
+
+    async def scenario():
+        api = lk_client.DebuggableBonchAPI()
+        return await api.get_group_files_page(page)
+
+    return asyncio.run(scenario()), sink[0].urls
+
+
+def test_get_group_files_page_returns_html_of_first_page(monkeypatch, load_fixture):
+    page = load_fixture("group_files.html")
+
+    html, urls = _get_group_files_page(monkeypatch, _FlakyResponse(200, page.encode("utf-8")))
+
+    assert html == page
+    assert urls == [_GROUP_FILES_URL]
+
+
+def test_get_group_files_page_requests_page_n(monkeypatch, load_fixture):
+    page = load_fixture("group_files.html").encode("utf-8")
+
+    _, urls = _get_group_files_page(monkeypatch, _FlakyResponse(200, page), page=3)
+
+    assert urls == [f"{_GROUP_FILES_URL}?page=3"]
+
+
+def test_get_group_files_page_raises_session_expired_on_login_no_stub(monkeypatch):
+    """Без живой сессии ЛК отдаёт короткий <script> с редиректом на login=no,
+    как и message.php, — это не «пустой список», а повод войти заново."""
+    stub = b'<script>window.location.href="https://lk.sut.ru/index.php?login=no";</script>'
+
+    with pytest.raises(lk_client.SessionExpired, match="Session expired"):
+        _get_group_files_page(monkeypatch, _FlakyResponse(200, stub))
+
+
+def test_get_group_files_page_raises_session_expired_on_err_msg(monkeypatch):
+    with pytest.raises(lk_client.SessionExpired):
+        _get_group_files_page(monkeypatch, _FlakyResponse(200, lk_client.ERR_MSG.encode("utf-8")))
+
+
+def test_get_group_files_page_raises_lk_unavailable_on_http_error(monkeypatch):
+    with pytest.raises(lk_client.LKUnavailable, match="404"):
+        _get_group_files_page(monkeypatch, _FlakyResponse(404, b"Not Found"))
+
+
+# --- скачивание файла ЛК -----------------------------------------------------
+
+class _FakeFileResponse:
+    """Ответ aiohttp для download_lk_file: тело отдаётся кусками через content.iter_chunked."""
+
+    def __init__(self, status=200, body=b"", content_length=None):
+        self.status = status
+        self.content_length = content_length
+        self.content = self
+        self._body = body
+        self.chunks_read = 0
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def iter_chunked(self, size):
+        for start in range(0, len(self._body), size):
+            self.chunks_read += 1
+            yield self._body[start:start + size]
+
+
+def _download(monkeypatch, response, url="https://lk.sut.ru/cabinet/ini/subconto/sendto/101/7/f"):
+    """Скачивает файл через заглушку; возвращает (байты, [(url, kwargs) запросов])."""
+    gets = []
+
+    class _FileSession:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def get(self, url, **kwargs):
+            gets.append((url, kwargs))
+            return response
+
+    _patch_session(monkeypatch, _FileSession)
+
+    async def scenario():
+        api = lk_client.DebuggableBonchAPI()
+        api.cookies = {"PHPSESSID": "live"}
+        return await api.download_lk_file(url)
+
+    return asyncio.run(scenario()), gets
+
+
+def test_download_lk_file_returns_bytes_with_session_cookies(monkeypatch):
+    data, gets = _download(monkeypatch, _FakeFileResponse(200, b"%PDF-1.7 binary"))
+
+    assert data == b"%PDF-1.7 binary"
+    url, kwargs = gets[0]
+    assert url == "https://lk.sut.ru/cabinet/ini/subconto/sendto/101/7/f"
+    assert kwargs["cookies"] == {"PHPSESSID": "live"}
+
+
+def test_download_lk_file_too_large_by_content_length_is_not_read(monkeypatch):
+    """Больше 50 МБ Bot API в sendDocument не примет — такой файл даже не читаем."""
+    assert lk_client.LK_FILE_MAX_BYTES == 50 * 1024 * 1024
+    response = _FakeFileResponse(200, b"x", content_length=lk_client.LK_FILE_MAX_BYTES + 1)
+
+    with pytest.raises(lk_client.FileTooLarge):
+        _download(monkeypatch, response)
+    assert response.chunks_read == 0
+
+
+def test_download_lk_file_stops_reading_past_limit(monkeypatch):
+    """Без Content-Length предел ловится по ходу чтения — дальше не читаем."""
+    monkeypatch.setattr(lk_client, "LK_FILE_MAX_BYTES", 100)
+    response = _FakeFileResponse(200, b"x" * (4 * 64 * 1024))
+
+    with pytest.raises(lk_client.FileTooLarge):
+        _download(monkeypatch, response)
+    assert response.chunks_read == 1
+
+
+def test_download_lk_file_raises_session_expired_on_login_no_stub(monkeypatch):
+    stub = b'<script>window.location.href="https://lk.sut.ru/index.php?login=no";</script>'
+
+    with pytest.raises(lk_client.SessionExpired, match="Session expired"):
+        _download(monkeypatch, _FakeFileResponse(200, stub))
+
+
+def test_download_lk_file_raises_session_expired_on_err_msg_in_cp1251(monkeypatch):
+    """Страницы ЛК — в cp1251; заглушка ERR_MSG вместо файла приходит так же."""
+    with pytest.raises(lk_client.SessionExpired):
+        _download(monkeypatch, _FakeFileResponse(200, lk_client.ERR_MSG.encode("cp1251")))
+
+
+def test_download_lk_file_raises_lk_unavailable_on_http_error(monkeypatch):
+    with pytest.raises(lk_client.LKUnavailable, match="502"):
+        _download(monkeypatch, _FakeFileResponse(502, b"Bad Gateway"))
