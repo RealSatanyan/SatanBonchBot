@@ -8,6 +8,7 @@ DebuggableBonchAPI создаёт aiohttp.CookieJar в __init__, поэтому 
 создаётся внутри event loop (через asyncio.run).
 """
 import asyncio
+from datetime import datetime
 
 import aiohttp
 import pytest
@@ -218,6 +219,36 @@ def test_get_raw_timetable_raises_on_login_no_redirect(monkeypatch):
 
     with pytest.raises(ValueError, match="login=no"):
         asyncio.run(scenario())
+
+
+# --- last_known_lesson_details: пара по последней удачной странице ----------
+
+def test_last_known_lesson_details_answers_from_last_good_page(monkeypatch, load_fixture):
+    """Когда ЛК не отвечает, есть ли пара — решаем по последней удачно
+    загруженной странице текущей недели. Она переживает и 30-секундный кэш,
+    и последующий сбой сети."""
+    monkeypatch.setattr(lk_client, "_LK_RETRY_BACKOFF_SEC", 0)
+    page = load_fixture("raspisanie_today.html").encode("utf-8")
+    _patch_session(monkeypatch, _scripted_session_cls([_FlakyResponse(200, page)], []))
+    monday_pair_3 = datetime(2026, 5, 18, 13, 30)
+
+    async def scenario():
+        api = lk_client.DebuggableBonchAPI()
+        assert api.last_known_lesson_details(monday_pair_3, 2) is None  # страницы ещё нет
+        await api.get_raw_timetable()
+        api._raw_timetable_cache_ts = 0  # кэш протух…
+        _patch_session(monkeypatch, _scripted_session_cls([ConnectionError("прокси")] * 3, []))
+        with pytest.raises(ConnectionError):  # …а ЛК лежит
+            await api.get_raw_timetable()
+        return api
+
+    api = asyncio.run(scenario())
+
+    assert api.last_known_lesson_details(monday_pair_3, 2)["subject"] == "Базы данных"
+    # 18.05 на странице есть, 7-й пары в нём нет — «пары нет».
+    assert api.last_known_lesson_details(datetime(2026, 5, 18, 20, 30), 6) is False
+    # 20.05 на странице нет — «неизвестно».
+    assert api.last_known_lesson_details(datetime(2026, 5, 20, 9, 30), 0) is None
 
 
 # --- get_timetable(week_offset=...): следующая/предыдущая неделя ------------

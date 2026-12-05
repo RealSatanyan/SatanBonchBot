@@ -34,6 +34,10 @@ controllers = {}  # Словарь для хранения контроллер�
 # и извлечённый тик (_run_tick) пользовались одним объектом.
 MOSCOW_TZ = pytz.timezone('Europe/Moscow')
 
+# Сколько проверок gate'а подряд в одной паре может упасть (ЛК не отвечает),
+# прежде чем пользователя предупредят — один раз на пару (_note_gate_failure).
+LK_DOWN_ALERT_TICKS = 2
+
 
 class LessonController:
     def __init__(self, api, bot, user_id):
@@ -45,6 +49,11 @@ class LessonController:
         self.notified = False  # Флаг для отслеживания отправки уведомления
         self._last_success_lesson_key: Optional[str] = None
         self._last_upcoming_lesson_key: Optional[str] = None
+        # «ЛК не отвечает»: пара текущей серии сбоев gate'а, их число подряд
+        # и пара, о которой уже предупредили (см. _note_gate_failure).
+        self._gate_fail_key: Optional[str] = None
+        self._gate_failures = 0
+        self._lk_down_alerted_key: Optional[str] = None
 
         # Интервалы пар (начало и конец)
         self.lesson_intervals = LESSON_INTERVALS
@@ -195,7 +204,9 @@ class LessonController:
                         "Не удалось проверить расписание перед автокликом для user_id=%s",
                         self.user_id, exc_info=True,
                     )
+                    await self._note_gate_failure(now_dt, current_idx)
                     return
+                self._gate_failures = 0
             if current_details is None:
                 logging.info(
                     "Пара %s в %s не в расписании на сегодня — клик пропускаем (user_id=%s)",
@@ -240,6 +251,40 @@ class LessonController:
             # Если время пар закончилось, сбрасываем флаг уведомления
             self.notified = False
             logging.info("Сейчас не время пар. Клик не выполнен.")
+
+    async def _note_gate_failure(self, now_dt: datetime, idx: int) -> None:
+        """Gate не достучался до ЛК: копит сбои подряд в паре и на
+        LK_DOWN_ALERT_TICKS-м один раз на пару предупреждает пользователя.
+
+        Бот ходит в ЛК только через прокси, а тот выпадает на 30–90 минут —
+        без предупреждения отметка в начале пары терялась молча. Есть ли пара
+        сегодня — по последней удачной странице расписания; пары нет — молчим.
+        Сбой отправки только логируется: тик из-за него не падает.
+        """
+        key = f"{now_dt.strftime('%Y-%m-%d')}_lesson_{idx}"
+        if key != self._gate_fail_key:
+            self._gate_fail_key, self._gate_failures = key, 0
+        self._gate_failures += 1
+        if self._gate_failures < LK_DOWN_ALERT_TICKS or self._lk_down_alerted_key == key:
+            return
+
+        details = self.api.last_known_lesson_details(now_dt, idx)
+        if details is False:
+            return
+        if details:
+            text = (f"⚠️ ЛК не отвечает, а сейчас {idx + 1}-я пара: {details.get('subject') or '—'}. "
+                    "Бот пробует отметить каждую минуту — если можешь, отметься вручную.")
+        else:
+            text = (f"⚠️ ЛК не отвечает во время {idx + 1}-й пары. "
+                    "Бот пробует отметить каждую минуту — если пара есть, отметься вручную.")
+        try:
+            await self.bot.send_message(self.user_id, text)
+            self._lk_down_alerted_key = key
+            logging.info("ЛК не отвечает %s проверок подряд — предупредил user_id=%s (пара %s)",
+                         self._gate_failures, self.user_id, idx + 1)
+        except Exception:
+            logging.warning("Не удалось предупредить user_id=%s, что ЛК не отвечает",
+                            self.user_id, exc_info=True)
 
     def start(self) -> bool:
         """Запускает фоновый цикл автоотметки.

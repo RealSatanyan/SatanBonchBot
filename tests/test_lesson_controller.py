@@ -25,13 +25,16 @@ class _FakeApi:
     login_result = True
 
     def __init__(self, click_result=0, upcoming_details=None, raw_timetable="",
-                 current_details=None):
+                 current_details=None, last_known=None):
         self.click_result = click_result
         self.upcoming_details = upcoming_details
         self.raw_timetable = raw_timetable
         # Детали пары, которая сейчас идёт у пользователя (для gate автоотметки):
         # None ≡ «у юзера нет пары с этим номером сегодня».
         self.current_details = current_details
+        # Ответ last_known_lesson_details (по последней удачной странице):
+        # dict — пара есть, False — пары нет, None — неизвестно.
+        self.last_known = last_known
         self.click_calls = 0
         self.current_details_calls = 0
         self.logged_in = None
@@ -52,6 +55,9 @@ class _FakeApi:
         if isinstance(self.current_details, BaseException):
             raise self.current_details
         return self.current_details
+
+    def last_known_lesson_details(self, now_dt, target_pair_index):
+        return self.last_known
 
     async def get_raw_timetable(self):
         if isinstance(self.raw_timetable, BaseException):
@@ -167,6 +173,111 @@ def test_tick_propagates_value_error_from_current_lesson_details(monkeypatch):
 
     with pytest.raises(ValueError):
         asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 30)))
+
+
+# --- _run_tick: ЛК не отвечает во время пары ---------------------------------
+
+def _lk_down_api(last_known):
+    """Фейк API, у которого gate падает сетевой ошибкой — ЛК не отвечает."""
+    return _FakeApi(current_details=OSError("ЛК не отвечает"), last_known=last_known)
+
+
+def test_tick_warns_once_when_lk_down_during_scheduled_pair(monkeypatch):
+    """Регрессия: ЛК через прокси выпадает на 30–90 минут — gate падал по сети,
+    тик молча выходил, и пользователь не знал, что отметки не будет. Теперь на
+    LK_DOWN_ALERT_TICKS-м сбое подряд — одно предупреждение на пару, и оно не
+    повторяется: ни дальше, ни после успеха и новых сбоев в той же паре."""
+    _notify(monkeypatch, enabled=False)
+    api, bot = _lk_down_api(last_known=_lesson_details(subject="Матан")), _FakeBot()
+    c = _controller(api, bot)
+
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 30)))
+    assert bot.sent == []  # один сбой — ещё не повод
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 33)))
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 36)))
+
+    assert bot.sent == [(1, "⚠️ ЛК не отвечает, а сейчас 1-я пара: Матан. Бот пробует "
+                            "отметить каждую минуту — если можешь, отметься вручную.")]
+
+    api.current_details = None  # ЛК ненадолго ожил…
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 40)))
+    api.current_details = OSError("ЛК не отвечает")  # …и снова упал
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 43)))
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 46)))
+
+    assert len(bot.sent) == 1
+    assert api.click_calls == 0
+
+
+def test_tick_lk_down_warns_when_schedule_unknown(monkeypatch):
+    """Удачной страницы нет или в ней нет сегодняшней даты — есть ли пара,
+    неизвестно: предупреждаем с оговоркой «если пара есть»."""
+    _notify(monkeypatch, enabled=False)
+    bot = _FakeBot()
+    c = _controller(_lk_down_api(last_known=None), bot)
+
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 13, 10)))
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 13, 13)))
+
+    assert bot.sent == [(1, "⚠️ ЛК не отвечает во время 3-й пары. Бот пробует отметить "
+                            "каждую минуту — если пара есть, отметься вручную.")]
+
+
+def test_tick_lk_down_silent_when_pair_not_scheduled(monkeypatch):
+    """По последней странице этой пары сегодня нет — ЛК лежит, но молчим."""
+    _notify(monkeypatch, enabled=False)
+    bot = _FakeBot()
+    c = _controller(_lk_down_api(last_known=False), bot)
+
+    for minute in (30, 33, 36):
+        asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, minute)))
+
+    assert bot.sent == []
+
+
+def test_tick_lk_down_count_resets_on_new_pair(monkeypatch):
+    """Сбои считаются по паре (дата + номер интервала): по одному сбою в 1-й
+    и во 2-й паре — это не два подряд; второй сбой во 2-й — уже тревога."""
+    _notify(monkeypatch, enabled=False)
+    bot = _FakeBot()
+    c = _controller(_lk_down_api(last_known=None), bot)
+
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 10, 30)))  # 1-я пара
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 10, 50)))  # 2-я пара
+    assert bot.sent == []
+
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 10, 53)))
+    assert len(bot.sent) == 1
+    assert "2-й пары" in bot.sent[0][1]
+
+
+def test_tick_lk_down_count_resets_after_success(monkeypatch):
+    """Удачная проверка gate'а между сбоями обнуляет счётчик."""
+    _notify(monkeypatch, enabled=False)
+    api, bot = _lk_down_api(last_known=None), _FakeBot()
+    c = _controller(api, bot)
+
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 30)))
+    api.current_details = None  # ЛК ответил
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 31)))
+    api.current_details = OSError("ЛК не отвечает")
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 32)))
+
+    assert bot.sent == []
+
+
+def test_tick_lk_down_warning_send_failure_does_not_raise(monkeypatch):
+    """Предупреждение не ушло в Telegram — только лог, тик не падает."""
+    _notify(monkeypatch, enabled=False)
+
+    class _BrokenBot:
+        async def send_message(self, user_id, text):
+            raise RuntimeError("Telegram недоступен")
+
+    c = _controller(_lk_down_api(last_known=None), _BrokenBot())
+
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 30)))
+    asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 33)))
 
 
 # --- _run_tick: напоминание о паре -------------------------------------------

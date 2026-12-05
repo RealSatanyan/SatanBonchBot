@@ -134,6 +134,10 @@ class DebuggableBonchAPI(BonchAPI):
         # Оставляем атрибут для обратной совместимости (используется в других местах кода),
         # но наполняем его из cookie_jar после логина.
         self.cookies = None
+        # 30-секундный кэш текущей недели (get_raw_timetable). Поля не
+        # сбрасываются — TTL проверяется только при чтении, — так что это заодно
+        # последняя удачно загруженная страница и время её загрузки: по ней
+        # last_known_lesson_details отвечает, пока ЛК не отвечает.
         self._raw_timetable_cache_html: Optional[str] = None
         self._raw_timetable_cache_ts: Optional[float] = None
 
@@ -461,6 +465,21 @@ class DebuggableBonchAPI(BonchAPI):
         target_pair_number = target_pair_index + 1
         html_text = await self.get_raw_timetable()
         return self._parse_today_start_lesson_details(html_text, today_date_str, target_pair_number)
+
+    def last_known_lesson_details(self, now_dt: datetime, target_pair_index: int) -> dict | bool | None:
+        """
+        Есть ли сегодня пара target_pair_index (0..6) — по последней удачно
+        загруженной странице текущей недели, без запроса в ЛК (ЛК не отвечает):
+        - dict деталей, как у get_current_lesson_details, — пара есть;
+        - False — страница покрывает сегодня, но этой пары на ней нет;
+        - None — неизвестно: страницы нет или в ней нет сегодняшней даты.
+        """
+        html_text = self._raw_timetable_cache_html
+        today_date_str = now_dt.strftime("%d.%m.%Y")
+        if not html_text or today_date_str not in html_text:
+            return None
+        details = self._parse_today_start_lesson_details(html_text, today_date_str, target_pair_index + 1)
+        return details or False
 
     def _extract_lesson_ids_fallback(self, timetable_html: str) -> tuple[str, ...]:
         """Запасной поиск lesson_id по id='knopXXXX' (см. parsers.extract_lesson_ids_fallback)."""
