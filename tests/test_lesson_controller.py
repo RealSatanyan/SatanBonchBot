@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import aiohttp
 import pytest
 
 from satanbonchbot import db
@@ -185,7 +186,7 @@ def test_tick_propagates_value_error_from_current_lesson_details(monkeypatch):
 
 def _lk_down_api(last_known):
     """Фейк API, у которого gate падает сетевой ошибкой — ЛК не отвечает."""
-    return _FakeApi(current_details=OSError("ЛК не отвечает"), last_known=last_known)
+    return _FakeApi(current_details=aiohttp.ClientConnectionError("ЛК не отвечает"), last_known=last_known)
 
 
 def test_tick_warns_once_when_lk_down_during_scheduled_pair(monkeypatch):
@@ -207,7 +208,7 @@ def test_tick_warns_once_when_lk_down_during_scheduled_pair(monkeypatch):
 
     api.current_details = None  # ЛК ненадолго ожил…
     asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 40)))
-    api.current_details = OSError("ЛК не отвечает")  # …и снова упал
+    api.current_details = aiohttp.ClientConnectionError("ЛК не отвечает")  # …и снова упал
     asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 43)))
     asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 46)))
 
@@ -268,7 +269,7 @@ def test_tick_lk_down_count_resets_after_success(monkeypatch):
     asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 30)))
     api.current_details = None  # ЛК ответил
     asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 31)))
-    api.current_details = OSError("ЛК не отвечает")
+    api.current_details = aiohttp.ClientConnectionError("ЛК не отвечает")
     asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 32)))
 
     assert bot.sent == []

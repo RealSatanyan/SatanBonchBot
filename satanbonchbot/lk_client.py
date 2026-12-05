@@ -152,10 +152,11 @@ class SessionExpired(ValueError):
 
 
 # Ожидаемые сбои обращения к ЛК: мёртвая сессия, ошибка HTTP от ЛК или прокси,
-# сеть и таймауты (asyncio.TimeoutError — подкласс OSError). Прокси до ЛК
-# падает на 30–90 минут, а gate автоотметки ходит в ЛК раз в минуту: полная
-# трассировка на каждый такой сбой только топила логи.
-EXPECTED_LK_ERRORS = (SessionExpired, LKUnavailable, aiohttp.ClientError, OSError)
+# сеть (aiohttp.ClientError) и таймауты (asyncio.TimeoutError — это TimeoutError).
+# Прокси до ЛК падает на 30–90 минут, а gate автоотметки ходит в ЛК раз в минуту:
+# полная трассировка на каждый такой сбой только топила логи. OSError целиком
+# не берём: он прятал бы локальные баги — нет файла, нет прав, кончился диск.
+EXPECTED_LK_ERRORS = (SessionExpired, LKUnavailable, aiohttp.ClientError, TimeoutError)
 
 
 def log_lk_failure(message: str, *args, error: BaseException) -> None:

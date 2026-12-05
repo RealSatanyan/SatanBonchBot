@@ -201,7 +201,7 @@ def test_login_network_error_is_one_warning_without_traceback(monkeypatch, caplo
 
     class _BrokenSession(_FakeLoginSession):
         def get(self, url, **kwargs):
-            raise ConnectionError("сеть недоступна")
+            raise aiohttp.ClientConnectionError("сеть недоступна")
 
     records = _login_logs(_BrokenSession, monkeypatch, caplog)
 
@@ -226,9 +226,17 @@ def test_log_lk_failure_expected_error_is_one_warning_line(caplog, error):
     assert type(error).__name__ in caplog.records[0].getMessage()
 
 
-def test_log_lk_failure_unexpected_error_keeps_traceback(caplog):
+@pytest.mark.parametrize("error", [
+    KeyError("messages"),
+    FileNotFoundError(2, "No such file or directory", "/tmp/attach.pdf"),
+    PermissionError(13, "Permission denied", "/tmp/attach.pdf"),
+    OSError(28, "No space left on device"),
+], ids=["key_error", "file_not_found", "permission", "disk_full"])
+def test_log_lk_failure_unexpected_error_keeps_traceback(caplog, error):
+    """Локальные сбои (нет файла, нет прав, кончился диск в lk_upload_file) —
+    это баги, а не ЛК: трассировка нужна, а OSError целиком их прятал."""
     with caplog.at_level(logging.DEBUG):
-        lk_client.log_lk_failure("Ошибка опроса сообщений ЛК для %s", 7, error=KeyError("messages"))
+        lk_client.log_lk_failure("Ошибка опроса сообщений ЛК для %s", 7, error=error)
 
     assert [r.levelno for r in caplog.records] == [logging.ERROR]
     assert caplog.records[0].exc_info
