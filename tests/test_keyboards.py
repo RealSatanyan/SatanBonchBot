@@ -132,5 +132,5 @@ def test_notify_settings_text_disabled():
 def test_help_text_covers_main_sections():
     help_text = keyboards.HELP_TEXT
     for keyword in ("Расписание", "Автоотметка", "Сообщения", "Файлы группы", "Профиль",
-                    "/login", "/help", "/files"):
+                    "/login", "/help", "/files", "/group"):
         assert keyword in help_text

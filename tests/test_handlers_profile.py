@@ -9,17 +9,20 @@ from types import SimpleNamespace
 
 from satanbonchbot import db
 from satanbonchbot import lk_client
+from satanbonchbot import timetable_service
 from satanbonchbot.handlers.profile import  (
     cb_notify_toggle,
     cb_notify_minutes,
     cb_logout,
     cb_subs_settings,
     cb_subs_toggle,
+    cmd_group,
 )
 
 
 class FakeMessage:
-    def __init__(self, user_id=1):
+    def __init__(self, user_id=1, text=None):
+        self.text = text
         self.from_user = SimpleNamespace(id=user_id)
         self.answers = []
         self.edits = []
@@ -118,3 +121,94 @@ def test_subs_toggle_messages_flips_db_flag(temp_db):
 
     assert db.get_notify_messages_enabled(1) is False
     assert db.get_notify_schedule_enabled(1) is True
+
+
+# --- /group: учебная группа вручную ------------------------------------------
+
+def _register_with_group(conn, user_id, group, manual=0):
+    conn.execute(
+        "INSERT INTO users (user_id, email, password, group_name, group_manual) VALUES (?, 'e', 'p', ?, ?)",
+        (user_id, group, manual),
+    )
+    conn.commit()
+
+
+def _group_reply(text, user_id=1):
+    message = FakeMessage(user_id=user_id, text=text)
+    asyncio.run(cmd_group(message))
+    return message.answers[-1]["text"]
+
+
+class _OneGroupPageApi:
+    """Клиент ЛК, чья страница raspisanie.php называет одну группу."""
+
+    async def get_raw_timetable(self):
+        return ('<a href="https://lk.sut.ru/cabinet/project/cabinet/forms/'
+                'spisok_stud_sql.php?groups=9001">ТСТ-101</a>')
+
+
+def test_group_shows_group_and_where_it_came_from(temp_db):
+    _register_with_group(temp_db, 1, "ПРБ-22")
+
+    reply = _group_reply("/group")
+    assert "ПРБ-22" in reply and "по ЛК" in reply
+
+    db.set_user_group(1, "ПРБ-22", manual=True)
+    assert "вручную" in _group_reply("/group")
+
+
+def test_group_sets_known_group_by_hand(temp_db, monkeypatch):
+    """Регистр и пробелы — как в расписании групп; определение по ЛК такую
+    группу больше не трогает."""
+    _register_with_group(temp_db, 1, "ТСТ-101")
+    monkeypatch.setattr(timetable_service, "all_groups_timetable_cache", {"ТСТ-101": [], "ПРБ-22м": []})
+
+    reply = _group_reply("/group  прб - 22М ")
+
+    assert db.get_user_group(1) == "ПРБ-22м"
+    assert db.get_user_group_manual(1) is True
+    assert "ПРБ-22м" in reply
+
+
+def test_group_rejects_name_missing_from_group_timetables(temp_db, monkeypatch):
+    _register_with_group(temp_db, 1, "ТСТ-101")
+    monkeypatch.setattr(timetable_service, "all_groups_timetable_cache", {"ТСТ-101": [], "ПРБ-22": []})
+
+    reply = _group_reply("/group ЯЯЯ-99")
+
+    assert reply.startswith("❌")
+    assert db.get_user_group(1) == "ТСТ-101"
+    assert db.get_user_group_manual(1) is False
+
+
+def test_group_without_group_timetables_accepts_group_like_names_only(temp_db, monkeypatch):
+    """Расписание групп ещё не загружено — сверить не с чем: берём по образцу."""
+    _register_with_group(temp_db, 1, None)
+    monkeypatch.setattr(timetable_service, "all_groups_timetable_cache", None)
+
+    assert _group_reply("/group привет").startswith("❌")
+    assert db.get_user_group(1) is None
+
+    _group_reply("/group ябв-12")
+    assert db.get_user_group(1) == "ЯБВ-12"
+
+
+def test_group_auto_redetects_at_once_when_logged_in(temp_db, reset_registries):
+    _register_with_group(temp_db, 1, "ПРБ-22", manual=1)
+    lk_client.apis[1] = _OneGroupPageApi()
+
+    reply = _group_reply("/group auto")
+
+    assert db.get_user_group_manual(1) is False
+    assert db.get_user_group(1) == "ТСТ-101"
+    assert "ТСТ-101" in reply
+
+
+def test_group_auto_without_lk_client_waits_for_next_login(temp_db, reset_registries):
+    _register_with_group(temp_db, 1, "ПРБ-22", manual=1)
+
+    reply = _group_reply("/group auto")
+
+    assert db.get_user_group_manual(1) is False
+    assert db.get_user_group(1) == "ПРБ-22"
+    assert "вход" in reply

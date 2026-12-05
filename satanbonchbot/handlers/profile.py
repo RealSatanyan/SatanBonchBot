@@ -1,10 +1,14 @@
-"""Обработчики aiogram: профиль (настройки уведомлений, повторный вход, выход).
+"""Обработчики aiogram: профиль (настройки уведомлений, повторный вход, выход,
+учебная группа — /group).
 
 Извлечено из main.py (задача 4.1, шаг 12e). Поведение хэндлеров не менялось —
 только декоратор @dp.* → @router.* и импорты из извлечённых модулей.
 """
+import re
+from typing import Optional
 
-from aiogram import Router, F
+from aiogram import Router, F, types
+from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery
 
@@ -29,6 +33,8 @@ from satanbonchbot.db import  (
 from satanbonchbot import db
 from satanbonchbot import lk_client
 from satanbonchbot import lesson_controller
+from satanbonchbot import timetable_service
+from satanbonchbot.login_service import  detect_user_group
 
 router = Router()
 
@@ -139,3 +145,68 @@ async def cb_logout(callback_query: CallbackQuery, state: FSMContext):
         "Расписание по-прежнему доступно без входа.",
         reply_markup=main_menu_kb(),
     )
+
+
+# --- /group: учебная группа --------------------------------------------------
+
+# Похоже на название группы — когда сверить не с чем: расписание групп ещё не загружено.
+GROUP_NAME_RE = re.compile(r"^[А-ЯЁA-Z]{2,6}-\d{2,3}[А-ЯЁа-яё]?$")
+GROUP_HINT = "Задать вручную: /group НАЗВАНИЕ. Вернуть определение по ЛК: /group auto"
+
+
+def _known_group(text: str) -> Optional[str]:
+    """
+    Название группы так, как оно записано в расписании групп: пробелы
+    убираются, регистр сверяется без учёта. Нет такой группы — None. Расписание
+    групп ещё не загружено — любое название по образцу GROUP_NAME_RE.
+    """
+    name = "".join(text.split())
+    cache = timetable_service.all_groups_timetable_cache
+    if cache:
+        return next((group for group in cache if group.casefold() == name.casefold()), None)
+    name = name.upper()
+    return name if GROUP_NAME_RE.match(name) else None
+
+
+@router.message(Command("group"))
+async def cmd_group(message: types.Message):
+    """
+    /group — учебная группа и откуда она: задана вручную или найдена в ЛК.
+    /group НАЗВАНИЕ — задать вручную: в ЛК групп бывает несколько, и
+    определение брало чужую. /group auto — снова определять по ЛК.
+    От группы зависят уведомления об изменении расписания и полные ФИО
+    преподавателей в личном расписании.
+    """
+    user_id = message.from_user.id
+    if not db.is_registered(user_id):
+        await message.answer("Сначала войди в ЛК: /login")
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if not arg:
+        group = db.get_user_group(user_id)
+        if group is None:
+            await message.answer(f"👥 Группа не определена.\n{GROUP_HINT}")
+        else:
+            source = "задана вручную" if db.get_user_group_manual(user_id) else "определена по ЛК"
+            await message.answer(f"👥 Группа: {group} ({source}).\n{GROUP_HINT}")
+        return
+
+    if arg.casefold() == "auto":
+        db.set_user_group_auto(user_id)
+        api = lk_client.apis.get(user_id)
+        if api is None:
+            await message.answer("🔄 Группа снова определяется по ЛК — при следующем входе.")
+            return
+        await detect_user_group(user_id, api)
+        group = db.get_user_group(user_id) or "не найдена"
+        await message.answer(f"🔄 Группа снова определяется по ЛК: {group}.")
+        return
+
+    group = _known_group(arg)
+    if group is None:
+        await message.answer(f"❌ Не знаю группы «{arg[:40]}». Напиши, как в расписании групп.")
+        return
+    db.set_user_group(user_id, group, manual=True)
+    await message.answer(f"✅ Группа {group} задана вручную — по ЛК её больше не меняю.")
