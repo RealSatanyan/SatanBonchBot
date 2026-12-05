@@ -266,9 +266,14 @@ MESSAGE_FILES_MAX_AGE_DAYS = 3
 MESSAGE_FILES_PER_POLL = 10
 
 
+def _one_line(text: str) -> str:
+    """Переносы и пробелы из вёрстки ЛК — в один пробел: строка подписи не должна рваться."""
+    return ' '.join(text.split())
+
+
 def group_file_caption(item: dict) -> str:
     """Подпись документа из «Файлов группы»: «📁 Тема» / «👤 Отправитель · ДД.ММ.ГГГГ»."""
-    return f"📁 {item['subject']}\n👤 {item['sender']} · {item['date'][:10]}"
+    return f"📁 {_one_line(item['subject'])}\n👤 {_one_line(item['sender'])} · {item['date'][:10]}"
 
 
 def message_file_caption(msg: dict) -> str:
@@ -277,7 +282,8 @@ def message_file_caption(msg: dict) -> str:
     # Хвост в скобках отрезаем, как в списке входящих и в сводке.
     if '(' in sender:
         sender = sender.split('(')[0].strip()
-    return f"✉️ {msg.get('title') or 'Без названия'}\n👤 {sender} · {(msg.get('date') or '')[:10]}"
+    title = msg.get('title') or 'Без названия'
+    return f"✉️ {_one_line(title)}\n👤 {_one_line(sender)} · {(msg.get('date') or '')[:10]}"
 
 
 def _clip(text: str, limit: int) -> str:

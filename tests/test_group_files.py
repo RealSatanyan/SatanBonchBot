@@ -364,3 +364,15 @@ def test_poll_loop_checks_group_files_in_own_try(monkeypatch, reset_registries):
         asyncio.run(messages_service.message_poll_loop())
 
     assert calls == [("messages", 1), ("files", 1)]
+
+
+# --- подпись-контракт ------------------------------------------------------------
+
+def test_caption_first_line_stays_one_line_when_lk_wraps_subject():
+    """Шлюз владельца читает тему из первой строки подписи — перенос строки
+    или лишние пробелы из вёрстки ЛК не должны её разрывать."""
+    item = {"subject": "Основы\n   радиотехники", "sender": "Петров  Пётр\nПетрович", "date": "23.11.2026 17:09"}
+    msg = {"title": "Пересдача\nэкзамена", "sender": "Деканат (каф. ИБ)", "date": "05.12.2026 10:00"}
+
+    assert messages_service.group_file_caption(item) == "📁 Основы радиотехники\n👤 Петров Пётр Петрович · 23.11.2026"
+    assert messages_service.message_file_caption(msg) == "✉️ Пересдача экзамена\n👤 Деканат · 05.12.2026"
