@@ -475,6 +475,15 @@ async def _load_all_group_files(user_id: int):
     return list(items.values())
 
 
+def _semester_start(today: date) -> date:
+    """Начало текущего семестра: осенний — с 1 сентября (январь — его сессия), весенний — с 1 февраля."""
+    if today.month >= 9:
+        return date(today.year, 9, 1)
+    if today.month == 1:
+        return date(today.year - 1, 9, 1)
+    return date(today.year, 2, 1)
+
+
 async def check_new_group_files_for_user(user_id: int) -> int:
     """
     Опрашивает 1-ю страницу «Файлов группы» ЛК и присылает новые записи:
@@ -486,7 +495,7 @@ async def check_new_group_files_for_user(user_id: int) -> int:
     N в ЛК». Под тем же тумблером, что и уведомления о сообщениях (B.1).
 
     Пользователю из LK_FILES_BACKFILL_USERS первый опрос вместо этого
-    разово шлёт ВЕСЬ архив со всех страниц, без звука и без предела.
+    разово шлёт архив текущего семестра со всех страниц, без звука и без предела.
     """
     if not db.get_notify_messages_enabled(user_id):
         return 0
@@ -507,7 +516,14 @@ async def check_new_group_files_for_user(user_id: int) -> int:
         return 0
 
     new_items = sorted((item for item in items if item['id'] > (last_seen or 0)), key=lambda item: item['id'])
+    if backfill:
+        # Архив — только текущий семестр. 06.12 он начался с записи 2024 года:
+        # «это ж файл с самого начала учёбы».
+        since = _semester_start(_moscow_today())
+        new_items = [item for item in new_items if _message_date(item) >= since]
     if not new_items:
+        if backfill:  # за семестр пусто — точка отсчёта всё равно нужна, иначе архив грузился бы каждый опрос
+            db.set_last_seen_group_file_id(user_id, newest_id)
         return 0
     limit = len(new_items) if backfill else GROUP_FILES_PER_POLL
     for item in new_items[:limit]:

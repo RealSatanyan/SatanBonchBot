@@ -6,6 +6,7 @@
 фейковый messages_service.bot; паузы (asyncio.sleep) записываются, а не ждутся.
 """
 import asyncio
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -25,13 +26,13 @@ def _url(item_id, n=0):
     return f"https://lk.sut.ru/cabinet/ini/subconto/sendto/101/{item_id}/f{n}"
 
 
-def _row(item_id, subject="Физика", files=("Задание.pdf",), text="Решить к пятнице"):
+def _row(item_id, subject="Физика", files=("Задание.pdf",), text="Решить к пятнице", date="23-11-2026"):
     """Строка записи «Файлов группы» по вёрстке ЛК (8 <td>) + строка формы ответа."""
     links = "<br>".join(
         f'<a href="{_url(item_id, n)}" target="_blank">{name}</a>' for n, name in enumerate(files))
     return (
         f'<tr id="tr_{item_id}" onclick="tr_click({item_id});"><td>1</td><td>{SENDER}</td>'
-        f'<td>23-11-2026 <small>17:09:33</small></td><td>{subject}</td><td>{text}</td>'
+        f'<td>{date} <small>17:09:33</small></td><td>{subject}</td><td>{text}</td>'
         f'<td>{links}</td><td></td><td>Ответить</td></tr>'
         f'<tr><td></td><td><div id="otvet_{item_id}"><textarea></textarea></div></td></tr>'
     )
@@ -91,6 +92,7 @@ def lk(monkeypatch, temp_db):
         env.sleeps.append(seconds)
 
     monkeypatch.setattr(messages_service, "bot", env.bot)
+    monkeypatch.setattr(messages_service, "_moscow_today", lambda: date(2026, 12, 6))
     monkeypatch.setattr(lk_messages, "get_message_api", fake_get_message_api)
     monkeypatch.setattr(messages_service, "asyncio", SimpleNamespace(sleep=fake_sleep))
     monkeypatch.setattr(messages_service, "LK_FILES_BACKFILL_USERS", set())
@@ -269,6 +271,37 @@ def test_backfill_for_listed_user_sends_all_pages_silently_then_stores_max(lk, m
     assert len(lk.bot.sent) == 42  # 21 сообщение + 21 документ
     assert all(s["disable_notification"] is True for s in lk.bot.sent)
     assert db.get_last_seen_group_file_id(1) == 40
+
+
+def test_backfill_sends_only_this_semester(lk, monkeypatch):
+    """06.12 архив начался с записи 2024 года: «это ж файл с самого начала
+    учёбы». Разовая выгрузка — только текущий семестр."""
+    monkeypatch.setattr(messages_service, "LK_FILES_BACKFILL_USERS", {1})
+    lk.api = _FakeApi({1: _page([_row(30, date="29-10-2026"), _row(25, date="01-09-2026"),
+                                 _row(20, date="31-08-2026"), _row(10, date="06-10-2024")])})
+
+    assert asyncio.run(check_new_group_files_for_user(1)) == 2
+
+    assert lk.api.downloaded == [_url(25), _url(30)]  # старые первыми
+    assert db.get_last_seen_group_file_id(1) == 30
+
+
+def test_backfill_with_nothing_this_semester_still_sets_the_baseline(lk, monkeypatch):
+    monkeypatch.setattr(messages_service, "LK_FILES_BACKFILL_USERS", {1})
+    lk.api = _FakeApi({1: _page([_row(20, date="31-08-2026"), _row(10, date="06-10-2024")])})
+
+    assert asyncio.run(check_new_group_files_for_user(1)) == 0
+
+    assert lk.bot.sent == []
+    assert db.get_last_seen_group_file_id(1) == 20  # иначе архив грузился бы каждый опрос
+
+
+def test_semester_starts():
+    start = messages_service._semester_start
+    assert start(date(2026, 12, 6)) == date(2026, 9, 1)
+    assert start(date(2027, 1, 20)) == date(2026, 9, 1)  # январь — сессия осеннего семестра
+    assert start(date(2027, 3, 1)) == date(2027, 2, 1)
+    assert start(date(2026, 9, 1)) == date(2026, 9, 1)
 
 
 def test_backfill_is_one_time(lk, monkeypatch):
