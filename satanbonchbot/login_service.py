@@ -93,17 +93,31 @@ async def detect_user_group(user_id: int, api) -> None:
     Определяет учебную группу пользователя из ЛК (страница raspisanie.php)
     и сохраняет её в БД (задача C.0).
 
+    Групп на странице бывает несколько, и первая — не всегда своя. Поэтому:
+    группу, заданную вручную (/group), не трогаем вовсе; сохранённую, если она
+    среди найденных, оставляем; иначе берём первую, как раньше.
+
     Ошибки не пробрасывает: определение группы — побочный шаг и не должно
-    ломать вход. Группа нужна для уведомлений об изменении расписания (C.1).
+    ломать вход. Группа нужна для уведомлений об изменении расписания (C.1)
+    и для полных ФИО преподавателей в личном расписании.
     """
     try:
         html = await api.get_raw_timetable()
-        group = parsers.parse_user_group(html)
-        if group:
-            db.set_user_group(user_id, group)
-            logging.info("Группа пользователя %s определена: %s", user_id, group)
-        else:
+        groups = parsers.parse_user_groups(html)
+        stored = db.get_user_group(user_id)
+        if not groups:
             logging.info("Группа пользователя %s не найдена на странице расписания", user_id)
+        elif db.get_user_group_manual(user_id):
+            logging.info("Группы пользователя %s в ЛК: %s — оставлена %s, задана вручную",
+                         user_id, ", ".join(groups), stored)
+        else:
+            group = stored if stored in groups else groups[0]
+            db.set_user_group(user_id, group)
+            if len(groups) > 1:
+                logging.info("Группы пользователя %s в ЛК: %s — оставлена %s",
+                             user_id, ", ".join(groups), group)
+            else:
+                logging.info("Группа пользователя %s определена: %s", user_id, group)
         _detect_first_day(html)
     except Exception as e:
         lk_client.log_lk_failure("Не удалось определить группу пользователя %s", user_id, error=e)

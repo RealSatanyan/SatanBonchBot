@@ -58,22 +58,24 @@ def parse_id_name_pairs(text: str) -> dict:
 
 # --- lk.sut.ru raspisanie.php: номер недели и week_param ---------------------
 
-def parse_user_group(html: str):
+def parse_user_groups(html: str) -> list[str]:
     """
-    Извлекает название учебной группы пользователя со страницы raspisanie.php
-    личного кабинета (задача C.0).
+    Извлекает учебные группы пользователя со страницы raspisanie.php личного
+    кабинета (задача C.0).
 
-    На странице есть блок «Ваши учебные группы по расписанию…» со ссылкой на
-    список группы (spisok_stud_sql.php). Текст этой ссылки — название группы.
-    Возвращает название первой найденной группы (напр. 'ИБТС-41') либо None.
+    На странице есть блок «Ваши учебные группы по расписанию…» со ссылками на
+    списки групп (spisok_stud_sql.php); текст ссылки — название группы. Групп
+    бывает несколько, и первая на странице — не всегда своя, поэтому нужны все:
+    в порядке страницы, без повторов. Нет ни одной — пустой список.
     """
     soup = BeautifulSoup(html or "", 'html.parser')
+    groups = []
     for a in soup.find_all('a', href=True):
         if 'spisok_stud_sql' in a['href']:
             name = a.get_text(strip=True)
-            if name:
-                return name
-    return None
+            if name and name not in groups:
+                groups.append(name)
+    return groups
 
 
 def parse_week_number(html: str) -> int:

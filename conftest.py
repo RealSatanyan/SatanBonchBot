@@ -30,6 +30,7 @@ USERS_SCHEMA = """
         notify_minutes INTEGER NOT NULL DEFAULT 10,
         autoclick_enabled INTEGER NOT NULL DEFAULT 1,
         group_name TEXT,
+        group_manual INTEGER NOT NULL DEFAULT 0,
         last_seen_message_id TEXT,
         notify_schedule_enabled INTEGER NOT NULL DEFAULT 1,
         notify_messages_enabled INTEGER NOT NULL DEFAULT 1,

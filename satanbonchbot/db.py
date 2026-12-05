@@ -33,6 +33,7 @@ with closing(sqlite3.connect('users.db')) as _ddl_db:
             notify_minutes INTEGER NOT NULL DEFAULT 10,
             autoclick_enabled INTEGER NOT NULL DEFAULT 1,
             group_name TEXT,
+            group_manual INTEGER NOT NULL DEFAULT 0,
             last_seen_message_id TEXT,
             notify_schedule_enabled INTEGER NOT NULL DEFAULT 1,
             notify_messages_enabled INTEGER NOT NULL DEFAULT 1,
@@ -52,6 +53,11 @@ with closing(sqlite3.connect('users.db')) as _ddl_db:
     # уведомлений об изменении расписания. Nullable: определяется из ЛК.
     if 'group_name' not in _user_columns:
         _ddl_db.execute('ALTER TABLE users ADD COLUMN group_name TEXT')
+    # group_manual — группа задана пользователем (/group): определение по ЛК
+    # её не перезаписывает. На странице ЛК бывает несколько групп, и первая —
+    # не всегда своя.
+    if 'group_manual' not in _user_columns:
+        _ddl_db.execute('ALTER TABLE users ADD COLUMN group_manual INTEGER NOT NULL DEFAULT 0')
     # last_seen_message_id — id последнего виденного входящего ЛК (задача C.2);
     # по нему фоновый опрос отличает новые сообщения от уже показанных.
     if 'last_seen_message_id' not in _user_columns:
@@ -138,13 +144,39 @@ def get_user_group(user_id: int):
     return row[0] if row and row[0] else None
 
 
-def set_user_group(user_id: int, group_name: str) -> None:
-    """Сохраняет определённую из ЛК учебную группу пользователя."""
+def set_user_group(user_id: int, group_name: str, manual: bool = False) -> None:
+    """
+    Сохраняет учебную группу пользователя. manual=False — найденную в ЛК
+    (detect_user_group): группу, заданную вручную, она не перезаписывает.
+    manual=True — выбранную пользователем (/group).
+    """
     with conn:
-        cursor.execute(
-            'UPDATE users SET group_name = ? WHERE user_id = ?',
-            (group_name, user_id),
-        )
+        if manual:
+            cursor.execute(
+                'UPDATE users SET group_name = ?, group_manual = 1 WHERE user_id = ?',
+                (group_name, user_id),
+            )
+        else:
+            cursor.execute(
+                'UPDATE users SET group_name = ? WHERE user_id = ? AND group_manual = 0',
+                (group_name, user_id),
+            )
+
+
+def get_user_group_manual(user_id: int) -> bool:
+    """Задана ли группа пользователем вручную (/group), а не найдена в ЛК."""
+    cursor.execute('SELECT group_manual FROM users WHERE user_id = ?', (user_id,))
+    row = cursor.fetchone()
+    return bool(row and row[0])
+
+
+def set_user_group_auto(user_id: int) -> None:
+    """
+    /group auto: группа снова определяется по ЛК. Сохранённая остаётся до
+    следующего определения — и остаётся после него, если она есть в ЛК.
+    """
+    with conn:
+        cursor.execute('UPDATE users SET group_manual = 0 WHERE user_id = ?', (user_id,))
 
 
 def get_users_by_group(group_name: str) -> list:
