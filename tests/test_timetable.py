@@ -1,6 +1,7 @@
 """Тесты BonchAPI из public_timetable.py: разбор времени, фильтры, JSON, неделя."""
 import asyncio
 import json
+import logging
 
 import pytest
 
@@ -203,6 +204,23 @@ def test_get_timetable_once_survives_non_utf8_body():
 
 def test_get_timetable_once_non_200_returns_server_error():
     assert _get_once(_FakeResponse(503, b"")) == "Ошибка сервера"
+
+
+def test_get_timetable_once_logs_failure_at_debug(caplog):
+    """Сбой одной группы повторяется (get_timetable и проходы рефреша) — это
+    DEBUG: ~50 тыс. таких WARNING в неделю вытесняли из лога всё остальное."""
+    class _BrokenSession:
+        def post(self, url, data=None):
+            raise ConnectionError("cabinet.sut.ru не ответил")
+
+    api = BonchAPI("2026-02-03")
+    api.groups_id = {"1": "ИКВ-11"}
+    with caplog.at_level(logging.DEBUG):
+        result = asyncio.run(api._get_timetable_once(_BrokenSession(), "1", "1"))
+
+    assert result == "Ошибка сервера"
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(r.levelno == logging.DEBUG and "группы 1" in r.getMessage() for r in caplog.records)
 
 
 def test_get_timetable_once_parses_valid_html(load_fixture):

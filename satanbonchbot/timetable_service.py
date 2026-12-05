@@ -86,6 +86,7 @@ async def all_groups_timetable_with_progress(api):
         # cabinet.sut.ru нестабилен под нагрузкой: за один проход часть групп
         # отдаётся с ошибкой. Делаем несколько проходов, дозабирая только неудачные.
         pending = list(group_items)
+        results = []
         for pass_num in range(3):
             if not pending:
                 break
@@ -104,19 +105,19 @@ async def all_groups_timetable_with_progress(api):
             pending = still_failed
 
             if pending and pass_num < 2:
-                logging.info('Проход %s завершён, не удалось %s групп — повтор через 20с',
-                             pass_num + 1, len(pending))
+                logging.debug('Проход %s завершён, не удалось %s групп — повтор через 20с',
+                              pass_num + 1, len(pending))
                 await asyncio.sleep(20)
-
-        if pending:
-            logging.warning('После всех проходов не загрузилось групп: %s', len(pending))
 
     # Сохраняем в JSON (как в оригинальном методе)
     TimetableBonchAPI.save_to_json(timetable, 'timetable.json')
 
-    end = datetime.now()
-    logging.info(f'Всего групп получено: {len(timetable)}')
-    logging.info(f'Потрачено времени: {(end - start).total_seconds()} секунд')
+    # Итог рефреша — одна INFO-строка (сбои групп и проходы — DEBUG). Строки в
+    # results последнего прохода — ровно группы, не загрузившиеся и после всех
+    # проходов: «Расписание не найдено» (таблицы нет) или «Ошибка сервера».
+    skipped = results.count('Расписание не найдено')
+    logging.info('Расписание групп обновлено за %.0f с: загружено %s, не загрузилось %s, без расписания %s',
+                 (datetime.now() - start).total_seconds(), len(timetable), len(pending) - skipped, skipped)
 
     return timetable
 

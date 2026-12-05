@@ -111,7 +111,9 @@ class BonchAPI:
                 group_name = self.groups_id.get(group_id, group_id)
                 return parsers.parse_timetable_table(text, group_name, self.first_day)
         except Exception as e:
-            logging.warning("Не удалось получить расписание группы %s: %s", group_id, e)
+            # DEBUG: сбой группы повторяется (get_timetable, проходы рефреша), а итог
+            # рефреша — одна INFO-строка (timetable_service.all_groups_timetable_with_progress).
+            logging.debug("Не удалось получить расписание группы %s: %s", group_id, e)
             return 'Ошибка сервера'
 
     @staticmethod

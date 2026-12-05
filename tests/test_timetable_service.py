@@ -5,6 +5,7 @@
 reset_timetable_service.
 """
 import asyncio
+import logging
 
 from satanbonchbot.timetable_service import  get_all_groups_timetable, send_progress_update
 
@@ -257,6 +258,40 @@ def test_all_groups_timetable_with_progress_collects_all_groups(monkeypatch, res
 
     assert set(result.keys()) == {"ИКВ-11", "ИКВ-12"}
     assert ts.timetable_progress['total'] == 2
+
+
+def test_all_groups_timetable_with_progress_logs_one_summary_line(monkeypatch, caplog, reset_timetable_service):
+    """Рефреш (~412 групп раз в 6 ч) пишет ОДНУ INFO-строку итога: загружено /
+    не загрузилось / без расписания / время — и ни одного WARNING по группам."""
+    import aiohttp
+    import tqdm.asyncio
+
+    ts = reset_timetable_service
+
+    class _MixedAPI(_FakeTimetableAPI):
+        async def get_groups(self):
+            self.groups_id = {"1": "ИКВ-11", "2": "ИКВ-12", "3": "ИКВ-13"}
+
+        async def get_timetable(self, session, type_z, group_id):
+            return {"1": [{"Предмет": "Физика"}], "2": "Ошибка сервера",
+                    "3": "Расписание не найдено"}[group_id]
+
+    async def _fake_gather(*tasks, **kwargs):
+        return await asyncio.gather(*tasks)
+
+    monkeypatch.setattr(aiohttp, "ClientSession", _FakeAiohttpSession)
+    monkeypatch.setattr(aiohttp, "TCPConnector", lambda **kw: object())
+    monkeypatch.setattr(ts.TimetableBonchAPI, "save_to_json", staticmethod(lambda *a, **kw: None))
+    monkeypatch.setattr(tqdm.asyncio.tqdm_asyncio, "gather", _fake_gather)
+    monkeypatch.setattr(ts.asyncio, "sleep", _no_sleep)  # пауза 20 с между проходами
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(ts.all_groups_timetable_with_progress(_MixedAPI()))
+
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert len(infos) == 1
+    assert "загружено 1, не загрузилось 1, без расписания 1" in infos[0]
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 # --- A.3: фоновый рефреш + переопределение групп -----------------------------
