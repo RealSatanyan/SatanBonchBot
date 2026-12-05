@@ -456,3 +456,17 @@ def test_parse_recipients_empty_input_returns_empty_list():
 def test_parse_recipients_ignores_rows_without_id():
     html = "<td>Просто текст без идентификатора</td>"
     assert parsers.parse_recipients(html) == []
+
+
+# --- message_html_to_text (текст письма ЛК) ----------------------------------
+
+def test_message_html_to_text_unescapes_and_strips_tags():
+    """Конвертер «📖 Открыть сообщение»: сущности раскодированы, теги убраны,
+    переносы строк из самого текста письма остаются."""
+    assert parsers.message_html_to_text("<p>Сдать лабу &laquo;№3&raquo;</p>\nБригады: 1&ndash;4") == (
+        "Сдать лабу «№3»\nБригады: 1–4")
+
+
+def test_message_html_to_text_empty():
+    assert parsers.message_html_to_text("") == ""
+    assert parsers.message_html_to_text(None) == ""

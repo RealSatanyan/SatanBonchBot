@@ -178,14 +178,19 @@ async def show_message_list(user_id: int, chat_id: int, index: int):
 
 # --- Уведомления о новых сообщениях ЛК (задача C.2) --------------------------
 
+def _short_sender(sender):
+    """Отправитель письма без хвоста в скобках — как в списке входящих."""
+    if sender and '(' in sender:
+        return sender.split('(')[0].strip()
+    return sender
+
+
 async def _notify_new_messages(user_id: int, new_messages: list) -> None:
     """Шлёт пользователю уведомление о новых входящих ЛК (до 5 в списке)."""
     count = len(new_messages)
     lines = []
     for msg in new_messages[:5]:
-        sender = msg.get('sender', 'Неизвестно')
-        if sender and '(' in sender:
-            sender = sender.split('(')[0].strip()
+        sender = _short_sender(msg.get('sender', 'Неизвестно'))
         title = msg.get('title', 'Без названия')
         if len(title) > 80:
             title = title[:77] + '...'
@@ -281,10 +286,7 @@ def group_file_caption(item: dict) -> str:
 
 def message_file_caption(msg: dict) -> str:
     """Подпись вложения письма ЛК: «✉️ Тема» / «👤 Отправитель · ДД.ММ.ГГГГ»."""
-    sender = msg.get('sender') or 'Неизвестно'
-    # Хвост в скобках отрезаем, как в списке входящих и в сводке.
-    if '(' in sender:
-        sender = sender.split('(')[0].strip()
+    sender = _short_sender(msg.get('sender') or 'Неизвестно')
     title = msg.get('title') or 'Без названия'
     return f"✉️ {_one_line(title)}\n👤 {_one_line(sender)} · {(msg.get('date') or '')[:10]}"
 

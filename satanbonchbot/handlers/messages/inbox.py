@@ -9,7 +9,6 @@
 """
 
 import html
-import re
 import logging
 import time as time_module
 
@@ -18,6 +17,7 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 
+from satanbonchbot import parsers
 from satanbonchbot.keyboards import  login_prompt_kb
 from satanbonchbot.db import  is_registered
 from satanbonchbot.lk_messages import  fresh_call
@@ -167,12 +167,9 @@ async def handle_message_callback(callback_query: CallbackQuery):
             # только вложение) — .get(key, default) в этом случае default не
             # применяет, и сообщение открывалось бы с пустым заголовком/телом.
             title = message_data.get("name") or (msg_info.get("title") if msg_info else None) or "Без названия"
-            annotation = message_data.get("annotation") or "Нет текста"
-
-            # Декодируем HTML и удаляем теги
-            if annotation:
-                annotation = html.unescape(annotation)
-                annotation = re.sub(r'<[^>]+>', '', annotation)
+            # Декодируем HTML и удаляем теги — тем же конвертером, что и полный
+            # текст новых писем в фоновом опросе.
+            annotation = parsers.message_html_to_text(message_data.get("annotation") or "Нет текста")
 
             text = f"📋 <b>{html.escape(title)}</b>\n\n"
             if msg_info:

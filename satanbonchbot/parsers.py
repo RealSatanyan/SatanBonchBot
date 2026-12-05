@@ -10,6 +10,7 @@ bs4 и стандартной библиотеки.
 """
 from __future__ import annotations
 
+import html
 import logging
 import re
 import sys
@@ -479,6 +480,15 @@ def parse_message_rows(page_html: str) -> list:
             continue
 
     return messages
+
+
+def message_html_to_text(annotation) -> str:
+    """
+    Текст письма ЛК (annotation из sendto2.php) без HTML: сущности
+    раскодированы, теги убраны. Общий для «📖 Открыть сообщение» и полного
+    текста новых писем в опросе — второго конвертера не заводим.
+    """
+    return re.sub(r'<[^>]+>', '', html.unescape(annotation or ''))
 
 
 def parse_total_message_pages(html: str) -> int:

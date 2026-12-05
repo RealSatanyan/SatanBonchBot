@@ -272,3 +272,40 @@ def test_first_poll_sends_no_message_files(monkeypatch, temp_db):
 
     assert fake_bot.sent == []
     assert db.get_last_seen_message_id(1) == "m2"
+
+
+# --- сводка о новых письмах: точный текст --------------------------------------
+
+SUMMARY_7 = (
+    "📨 Новых сообщений в ЛК: 7\n\n"
+    "👤 Петров Пётр Петрович\n📋 Пересдача\n\n"
+    f"👤 Деканат\n📋 {'Т' * 77}...\n\n"
+    "👤 Деканат\n📋 Тема\n\n"
+    "👤 Деканат\n📋 Тема\n\n"
+    "👤 Деканат\n📋 Тема\n\n"
+    "…и ещё 2\n\n"
+    "Открой «✉️ Сообщения», чтобы прочитать."
+)
+
+
+def _seven_new_messages():
+    """7 новых писем над последним виденным m1: хвост в скобках у отправителя,
+    длинная тема — всё, что сводка обрезает."""
+    return [
+        _msg("m8", sender="Петров Пётр Петрович (каф. ИБ)", title="Пересдача"),
+        _msg("m7", title="Т" * 90),
+        *[_msg(f"m{n}") for n in range(6, 1, -1)],
+        _msg("m1"),
+    ]
+
+
+def test_summary_text_is_exact(monkeypatch, temp_db):
+    """Сводка — точный текст: для тех, кому не шлём полные тексты писем, она не меняется."""
+    from satanbonchbot import db
+    _add_user(temp_db, 1)
+    db.set_last_seen_message_id(1, "m1")
+    fake_bot = _patch(monkeypatch, _seven_new_messages())
+
+    assert asyncio.run(check_new_messages_for_user(1)) == 7
+
+    assert fake_bot.sent == [{'chat_id': 1, 'text': SUMMARY_7}]
