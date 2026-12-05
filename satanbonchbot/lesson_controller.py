@@ -77,6 +77,7 @@ async def relogin(user_id: int) -> Optional[lk_client.DebuggableBonchAPI]:
         return None
     email, password = result
     api = lk_client.DebuggableBonchAPI()
+    api.user_id = user_id  # в логах login() — user_id, не email
     if not await api.login(email, decrypt_password(password)):
         _relogin_failed_at[user_id] = time_module.monotonic()
         logging.warning("Повторный вход в ЛК для %s не удался — следующая попытка через %s ч",
@@ -224,12 +225,8 @@ class LessonController:
                     # тот же аргумент, что и у gate'а автоклика ниже (см. его except).
                     raise
                 except Exception as notify_error:
-                    logging.warning(
-                        "Не удалось отправить напоминание о паре для user_id=%s: %s",
-                        self.user_id,
-                        notify_error,
-                        exc_info=True,
-                    )
+                    lk_client.log_lk_failure("Не удалось отправить напоминание о паре для user_id=%s",
+                                             self.user_id, error=notify_error)
 
         if self.is_lesson_time(now):
             # Если уведомление еще не отправлено, отправляем его
@@ -254,11 +251,9 @@ class LessonController:
                     # вызов раньше click_start_lesson, и раньше именно здесь терялся сигнал
                     # для переавторизации в start_lesson).
                     raise
-                except Exception:
-                    logging.warning(
-                        "Не удалось проверить расписание перед автокликом для user_id=%s",
-                        self.user_id, exc_info=True,
-                    )
+                except Exception as gate_error:
+                    lk_client.log_lk_failure("Не удалось проверить расписание перед автокликом для user_id=%s",
+                                             self.user_id, error=gate_error)
                     await self._note_gate_failure(now_dt, current_idx)
                     return
                 self._gate_failures = 0
@@ -419,7 +414,7 @@ class LessonController:
                 await asyncio.sleep(60)  # Пауза перед повторной попыткой (1 минута)
                 continue  # Продолжаем цикл для повторной попытки
             except Exception as e:
-                logging.error(f"Ошибка при выполнении клика: {e}", exc_info=True)
+                lk_client.log_lk_failure("Ошибка при выполнении клика для user_id=%s", self.user_id, error=e)
                 await self.capture_debug_artifacts(e)
                 await asyncio.sleep(60)  # Пауза перед повторной попыткой (1 минута)
                 continue  # Продолжаем цикл для повторной попытки

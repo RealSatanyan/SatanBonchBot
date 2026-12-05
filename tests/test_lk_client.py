@@ -8,6 +8,7 @@ DebuggableBonchAPI создаёт aiohttp.CookieJar в __init__, поэтому 
 создаётся внутри event loop (через asyncio.run).
 """
 import asyncio
+import logging
 from datetime import datetime
 
 import aiohttp
@@ -135,6 +136,72 @@ def test_login_fails_on_network_error(monkeypatch):
             raise ConnectionError("сеть недоступна")
 
     assert _run_login(_BrokenSession, monkeypatch) is False
+
+
+# --- login: в логах user_id, не email; ожидаемый сбой — без трассировки -------
+
+def _login_logs(session_cls, monkeypatch, caplog):
+    _patch_session(monkeypatch, session_cls)
+
+    async def scenario():
+        api = lk_client.DebuggableBonchAPI()
+        api.user_id = 7
+        return await api.login("student@sut.ru", "secret")
+
+    with caplog.at_level(logging.DEBUG):
+        assert asyncio.run(scenario()) is False
+    return caplog.records
+
+
+@pytest.mark.parametrize("session_cls", [
+    type("_RejectSession", (_FakeLoginSession,), {"auth_text": "0"}),
+    type("_ForbiddenSession", (_FakeLoginSession,), {"get_status": 403}),
+], ids=["wrong_password", "http_403"])
+def test_login_failure_logs_user_id_not_email(monkeypatch, caplog, session_cls):
+    records = _login_logs(session_cls, monkeypatch, caplog)
+
+    assert not [r for r in records if "student@sut.ru" in r.getMessage()]
+    assert any("7" in r.getMessage() for r in records if r.levelno == logging.WARNING)
+    assert not [r for r in records if r.exc_info or r.levelno >= logging.ERROR]
+
+
+def test_login_network_error_is_one_warning_without_traceback(monkeypatch, caplog):
+    """Сеть или прокси легли — ожидаемо: одна строка WARNING, без трассировки и email."""
+    monkeypatch.setattr(lk_client, "_LK_RETRY_BACKOFF_SEC", 0)
+
+    class _BrokenSession(_FakeLoginSession):
+        def get(self, url, **kwargs):
+            raise ConnectionError("сеть недоступна")
+
+    records = _login_logs(_BrokenSession, monkeypatch, caplog)
+
+    assert not [r for r in records if r.exc_info or r.levelno >= logging.ERROR]
+    assert not [r for r in records if "student@sut.ru" in r.getMessage()]
+
+
+# --- log_lk_failure: ожидаемый сбой — строка, неожиданный — трассировка -------
+
+@pytest.mark.parametrize("error", [
+    lk_client.SessionExpired("Session expired - ERR_MSG from LK."),
+    lk_client.LKUnavailable("ЛК ответил 502 на raspisanie.php"),
+    asyncio.TimeoutError(),
+    aiohttp.ClientConnectionError("соединение оборвалось"),
+], ids=["session_expired", "lk_unavailable", "timeout", "network"])
+def test_log_lk_failure_expected_error_is_one_warning_line(caplog, error):
+    with caplog.at_level(logging.DEBUG):
+        lk_client.log_lk_failure("Не удалось определить группу пользователя %s", 7, error=error)
+
+    assert [(r.levelno, r.exc_info) for r in caplog.records] == [(logging.WARNING, None)]
+    assert "пользователя 7" in caplog.records[0].getMessage()
+    assert type(error).__name__ in caplog.records[0].getMessage()
+
+
+def test_log_lk_failure_unexpected_error_keeps_traceback(caplog):
+    with caplog.at_level(logging.DEBUG):
+        lk_client.log_lk_failure("Ошибка опроса сообщений ЛК для %s", 7, error=KeyError("messages"))
+
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+    assert caplog.records[0].exc_info
 
 
 # --- login: креды идут в теле POST, не в query-строке ------------------------

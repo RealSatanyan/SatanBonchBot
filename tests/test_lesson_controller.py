@@ -633,3 +633,17 @@ def test_tick_no_recovery_message_without_a_warning(monkeypatch):
     asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 33)))
 
     assert bot.sent == []
+
+
+def test_tick_gate_network_failure_logs_one_line_without_traceback(monkeypatch, caplog):
+    """Прокси до ЛК лежит 30–90 минут, gate проверяет раз в минуту — раньше
+    каждый тик писал в лог полную трассировку."""
+    import logging
+    _notify(monkeypatch, enabled=False)
+    c = _controller(_lk_down_api(last_known=False), _FakeBot())
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(c._run_tick(datetime(2026, 5, 19, 9, 30)))
+
+    assert not [r for r in caplog.records if r.exc_info]
+    assert [r.levelno for r in caplog.records if r.levelno >= logging.WARNING] == [logging.WARNING]

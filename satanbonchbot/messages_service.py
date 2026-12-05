@@ -556,13 +556,13 @@ async def message_poll_loop() -> None:
                 notified = await check_new_messages_for_user(user_id)
                 if notified:
                     logging.info("Уведомил пользователя %s о %s новых сообщениях ЛК", user_id, notified)
-            except Exception:
-                logging.warning("Ошибка опроса сообщений ЛК для %s", user_id, exc_info=True)
+            except Exception as e:
+                lk_client.log_lk_failure("Ошибка опроса сообщений ЛК для %s", user_id, error=e)
             # Отдельный try: сбой одного опроса не отменяет другой.
             try:
                 sent = await check_new_group_files_for_user(user_id)
                 if sent:
                     logging.info("Прислал пользователю %s %s новых записей «Файлов группы»", user_id, sent)
-            except Exception:
-                logging.warning("Ошибка опроса «Файлов группы» ЛК для %s", user_id, exc_info=True)
+            except Exception as e:
+                lk_client.log_lk_failure("Ошибка опроса «Файлов группы» ЛК для %s", user_id, error=e)
             await asyncio.sleep(2)

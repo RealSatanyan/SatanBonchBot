@@ -105,8 +105,8 @@ async def detect_user_group(user_id: int, api) -> None:
         else:
             logging.info("Группа пользователя %s не найдена на странице расписания", user_id)
         _detect_first_day(html)
-    except Exception:
-        logging.warning("Не удалось определить группу пользователя %s", user_id, exc_info=True)
+    except Exception as e:
+        lk_client.log_lk_failure("Не удалось определить группу пользователя %s", user_id, error=e)
 
 
 async def auto_login_user(user_id):
@@ -122,33 +122,32 @@ async def auto_login_user(user_id):
 
     email, password = result
     password = decrypt_password(password)
-    logging.info(f"Попытка автоматической авторизации для пользователя {user_id} (email: {email})")
+    logging.info("Попытка автоматической авторизации для пользователя %s", user_id)
     try:
-        lk_client.apis[user_id] = lk_client.DebuggableBonchAPI()
-        ok = await lk_client.apis[user_id].login(email, password)
-        if not ok:
-            raise ValueError("auto_login_failed")
+        api = lk_client.DebuggableBonchAPI()
+        api.user_id = user_id  # в логах login() — user_id, не email
+        lk_client.apis[user_id] = api
+        if await api.login(email, password):
+            lesson_controller.controllers[user_id] = LessonController(api, bot, user_id)  # Передаем bot и user_id
 
-        lesson_controller.controllers[user_id] = LessonController(lk_client.apis[user_id], bot, user_id)  # Передаем bot и user_id
+            # Определяем группу (C.0) и уточняем FIRST_DAY (см. _detect_first_day)
+            # на каждом логине, а не только пока группа неизвестна: иначе для
+            # пользователей с уже сохранённой группой автоопределение FIRST_DAY
+            # ждало бы до ближайшего фонового _redetect_user_groups (раз в
+            # GROUP_REDETECT_HOURS, по умолчанию сутки).
+            await detect_user_group(user_id, api)
 
-        # Определяем группу (C.0) и уточняем FIRST_DAY (см. _detect_first_day)
-        # на каждом логине, а не только пока группа неизвестна: иначе для
-        # пользователей с уже сохранённой группой автоопределение FIRST_DAY
-        # ждало бы до ближайшего фонового _redetect_user_groups (раз в
-        # GROUP_REDETECT_HOURS, по умолчанию сутки).
-        await detect_user_group(user_id, lk_client.apis[user_id])
-
-        logging.info("✅ Пользователь %s успешно автоматически авторизован.", user_id)
-        return True
+            logging.info("✅ Пользователь %s успешно автоматически авторизован.", user_id)
+            return True
+        # Неверный пароль или ЛК не пустил — ожидаемо: login() уже записал
+        # причину одной строкой WARNING. Раньше здесь бросался ValueError
+        # («auto_login_failed») и уходил в лог с трассировкой и email.
     except Exception as e:
-        error_msg = str(e)
-        logging.error(f"❌ Ошибка автоматической авторизации для пользователя {user_id} (email: {email}): {error_msg}", exc_info=True)
-        # Удаляем частично созданные объекты при ошибке
-        if user_id in lk_client.apis:
-            del lk_client.apis[user_id]
-        if user_id in lesson_controller.controllers:
-            del lesson_controller.controllers[user_id]
-        return False
+        logging.error("❌ Ошибка автоматической авторизации для пользователя %s: %s", user_id, e, exc_info=True)
+    # Удаляем частично созданные объекты при ошибке
+    lk_client.apis.pop(user_id, None)
+    lesson_controller.controllers.pop(user_id, None)
+    return False
 
 async def auto_start_lesson(user_id):
     """
@@ -171,6 +170,7 @@ async def perform_login(user_id: int, email: str, password: str) -> bool:
     """Входит в ЛК и сохраняет данные в БД только при успешном входе."""
     try:
         api = lk_client.DebuggableBonchAPI()
+        api.user_id = user_id  # в логах login() — user_id, не email
         ok = await api.login(email, password)
         if not ok:
             return False

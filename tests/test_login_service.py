@@ -5,10 +5,11 @@
 lesson_controller.controllers изолируются фикстурой reset_registries.
 """
 import asyncio
+import logging
 
 from satanbonchbot import lk_client
 from satanbonchbot import lesson_controller
-from satanbonchbot.login_service import  parse_login_credentials, perform_login, auto_login_user
+from satanbonchbot.login_service import  parse_login_credentials, perform_login, auto_login_user, detect_user_group
 from satanbonchbot.security import  encrypt_password
 
 
@@ -158,3 +159,48 @@ def test_auto_login_user_failed_login_cleans_up(monkeypatch, temp_db, reset_regi
     assert ok is False
     assert 561 not in lk_client.apis
     assert 561 not in lesson_controller.controllers
+
+
+# --- логи: ожидаемые сбои — одна строка WARNING, без трассировки и email -------
+
+def test_auto_login_user_wrong_password_logs_no_traceback_no_email(monkeypatch, caplog, temp_db, reset_registries):
+    """Прод: неверный пароль давал «❌ Ошибка автоматической авторизации …
+    (email: …): auto_login_failed» с трассировкой на каждом перезапуске."""
+    _patch_api(monkeypatch, login_result=False)
+    temp_db.execute(
+        "INSERT INTO users (user_id, email, password) VALUES (?, ?, ?)",
+        (562, "student@sut.ru", encrypt_password("secret")),
+    )
+    temp_db.commit()
+
+    with caplog.at_level(logging.DEBUG):
+        assert asyncio.run(auto_login_user(562)) is False
+
+    assert not [r for r in caplog.records if "student@sut.ru" in r.getMessage()]
+    assert not [r for r in caplog.records if r.exc_info or r.levelno >= logging.ERROR]
+
+
+class _TimetableFailsAPI:
+    def __init__(self, error):
+        self._error = error
+
+    async def get_raw_timetable(self):
+        raise self._error
+
+
+def test_detect_user_group_expired_session_is_one_warning_line(caplog, temp_db):
+    """Прод, 23.11–05.12: «Не удалось определить группу пользователя» с
+    трассировкой каждый день — на мёртвой сессии, то есть на ожидаемом сбое."""
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(detect_user_group(1, _TimetableFailsAPI(lk_client.SessionExpired("Session expired - ERR_MSG from LK."))))
+
+    assert [(r.levelno, r.exc_info) for r in caplog.records if r.levelno >= logging.WARNING] == [(logging.WARNING, None)]
+
+
+def test_detect_user_group_unexpected_error_keeps_traceback(caplog, temp_db):
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(detect_user_group(1, _TimetableFailsAPI(KeyError("group"))))
+
+    problems = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert [r.levelno for r in problems] == [logging.ERROR]
+    assert problems[0].exc_info

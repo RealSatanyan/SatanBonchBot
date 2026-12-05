@@ -135,7 +135,7 @@ async def lk_search_recipients(message_api: DebuggableBonchAPI, query: str):
     except lk_client.SessionExpired:
         raise
     except Exception as e:
-        logging.error(f"Ошибка при поиске получателей в ЛК: {type(e).__name__} {e}", exc_info=True)
+        lk_client.log_lk_failure("Ошибка при поиске получателей в ЛК", error=e)
         return []
 
 
@@ -178,7 +178,7 @@ async def lk_upload_file(message_api: DebuggableBonchAPI, filename: str, id: int
     except lk_client.SessionExpired:
         raise
     except Exception as e:
-        logging.error(f'Ошибка при загрузке файла в ЛК: {type(e).__name__} {e}', exc_info=True)
+        lk_client.log_lk_failure("Ошибка при загрузке файла в ЛК", error=e)
         return 0
 
 
@@ -237,5 +237,5 @@ async def lk_send_message(
     except lk_client.SessionExpired:
         raise
     except Exception as e:
-        logging.error(f'Ошибка при отправке сообщения в ЛК: {type(e).__name__} {e}', exc_info=True)
+        lk_client.log_lk_failure("Ошибка при отправке сообщения в ЛК", error=e)
         return False

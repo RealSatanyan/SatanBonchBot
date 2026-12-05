@@ -151,6 +151,21 @@ class SessionExpired(ValueError):
     """
 
 
+# Ожидаемые сбои обращения к ЛК: мёртвая сессия, ошибка HTTP от ЛК или прокси,
+# сеть и таймауты (asyncio.TimeoutError — подкласс OSError). Прокси до ЛК
+# падает на 30–90 минут, а gate автоотметки ходит в ЛК раз в минуту: полная
+# трассировка на каждый такой сбой только топила логи.
+EXPECTED_LK_ERRORS = (SessionExpired, LKUnavailable, aiohttp.ClientError, OSError)
+
+
+def log_lk_failure(message: str, *args, error: BaseException) -> None:
+    """Сбой обращения к ЛК в лог: ожидаемый — одна строка WARNING, прочий — ERROR с трассировкой."""
+    if isinstance(error, EXPECTED_LK_ERRORS):
+        logging.warning(f"{message}: %s: %s", *args, type(error).__name__, error)
+    else:
+        logging.error(f"{message}: %s", *args, error, exc_info=error)
+
+
 # Bot API принимает в sendDocument файлы до 50 МБ — больше незачем и скачивать.
 LK_FILE_MAX_BYTES = 50 * 1024 * 1024
 
@@ -195,6 +210,9 @@ class DebuggableBonchAPI(BonchAPI):
         super().__init__(*args, **kwargs)
         # Постоянный CookieJar: куки должны жить между запросами, иначе ЛК отвечает ERR_MSG/403.
         self.cookie_jar = aiohttp.CookieJar(unsafe=True)
+        # Чей это клиент — для логов login(): email и пароль в лог не пишем.
+        # Выставляют те, кто создаёт клиент для пользователя (вход, повторный вход).
+        self.user_id = None
         # Оставляем атрибут для обратной совместимости (используется в других местах кода),
         # но наполняем его из cookie_jar после логина.
         self.cookies = None
@@ -263,15 +281,14 @@ class DebuggableBonchAPI(BonchAPI):
                     # иначе чтение большой страницы кабинета может висеть.
                     status, body = await _lk_fetch(session, "GET", CABINET, read_body=False)
                     if status >= 400:
-                        logging.error("HTTP %s при открытии CABINET для %s. Тело: %s",
-                                      status, email, body[:500])
+                        logging.warning("Вход в ЛК (user_id=%s): HTTP %s при открытии CABINET", self.user_id, status)
                         return False
 
                     # Некоторым конфигурациям lk нужен ?login=no, оставляем как доп. шаг
                     status, body = await _lk_fetch(session, "GET", f"{CABINET}?login=no", read_body=False)
                     if status >= 400:
-                        logging.error("HTTP %s при открытии CABINET?login=no для %s. Тело: %s",
-                                      status, email, body[:500])
+                        logging.warning("Вход в ЛК (user_id=%s): HTTP %s при открытии CABINET?login=no",
+                                        self.user_id, status)
                         return False
 
                     status, text = await _lk_fetch(
@@ -283,8 +300,8 @@ class DebuggableBonchAPI(BonchAPI):
                         },
                     )
                     if status >= 400:
-                        logging.error("HTTP %s при POST AUTH для %s. Тело: %s",
-                                      status, email, text[:500])
+                        logging.warning("Вход в ЛК (user_id=%s): HTTP %s при POST AUTH. Тело: %s",
+                                        self.user_id, status, text[:500])
                         return False
 
                     # Обрезаем пробелы и переносы строк, так как сервер может возвращать '\n1' вместо '1'
@@ -292,11 +309,11 @@ class DebuggableBonchAPI(BonchAPI):
                     if text_clean == "1":
                         status, body = await _lk_fetch(session, "GET", f"{CABINET}?login=yes", read_body=False)
                         if status >= 400:
-                            logging.error("HTTP %s при открытии CABINET?login=yes для %s. Тело: %s",
-                                          status, email, body[:500])
+                            logging.warning("Вход в ЛК (user_id=%s): HTTP %s при открытии CABINET?login=yes",
+                                            self.user_id, status)
                             return False
                         self._refresh_cookies_view()
-                        logging.info("Успешная авторизация для %s", email)
+                        logging.info("Вход в ЛК (user_id=%s): успешно", self.user_id)
                         return True
 
                     # НЕ обновляем self.cookies здесь: анонимные GET на CABINET/
@@ -305,15 +322,11 @@ class DebuggableBonchAPI(BonchAPI):
                     # truthy несмотря на провалившийся логин — вызывающие, которые
                     # проверяют cookies вместо возврата login(), решили бы, что
                     # сессия рабочая (см. lk_messages.get_message_api).
-                    logging.warning(
-                        "Ошибка авторизации для %s: ответ сервера '%s' (очищенный: '%s')",
-                        email,
-                        text,
-                        text_clean,
-                    )
+                    logging.warning("Вход в ЛК (user_id=%s) отклонён: ответ сервера %r",
+                                    self.user_id, text_clean)
                     return False
         except Exception as e:
-            logging.error("Ошибка при авторизации для %s: %s", email, e, exc_info=True)
+            log_lk_failure("Вход в ЛК (user_id=%s) не удался", self.user_id, error=e)
             return False
 
     async def get_timetable(self, week_number: int = False, *, week_offset: int = False):
@@ -388,8 +401,10 @@ class DebuggableBonchAPI(BonchAPI):
                 # неотличима от легитимного отсутствия пары, и переавторизация никогда
                 # не запускалась (регрессия хотфикса 5f2bfba, gate дергает именно этот
                 # путь раньше click_start_lesson).
+                # DEBUG, не WARNING: SessionExpired и так попадёт в лог у вызывающего —
+                # одной строкой; на мёртвой сессии gate ходит сюда каждую минуту пары.
                 if (text or "").strip() == ERR_MSG:
-                    logging.warning("ЛК вернул ERR_MSG вместо расписания — похоже, сессия истекла.")
+                    logging.debug("ЛК вернул ERR_MSG вместо расписания — похоже, сессия истекла.")
                     raise SessionExpired("Session expired - ERR_MSG from LK. Need to re-authenticate.")
                 # Второй сигнал протухшей сессии — редирект на login=no. Тот же
                 # аргумент, что и для ERR_MSG выше: раньше это проверял только
@@ -397,7 +412,7 @@ class DebuggableBonchAPI(BonchAPI):
                 # get_upcoming_start_lesson_details тихо не находили <table> в
                 # этом HTML и отдавали None — неотличимо от «пары сегодня нет».
                 if "login=no" in (text or ""):
-                    logging.warning("ЛК вернул редирект на login=no — сессия истекла.")
+                    logging.debug("ЛК вернул редирект на login=no — сессия истекла.")
                     raise SessionExpired("Session expired - redirect to login=no. Need to re-authenticate.")
                 self._refresh_cookies_view()
                 if use_cache:
@@ -705,7 +720,7 @@ class DebuggableBonchAPI(BonchAPI):
         except SessionExpired:
             raise
         except Exception as e:
-            logging.error('Ошибка при получении страницы %s сообщений: %s', page, e, exc_info=True)
+            log_lk_failure('Ошибка при получении страницы %s сообщений', page, error=e)
             return empty
 
     async def get_group_files_page(self, page: int = 1) -> str:
@@ -845,7 +860,7 @@ class DebuggableBonchAPI(BonchAPI):
         except SessionExpired:
             raise
         except Exception as e:
-            logging.error('Ошибка при получении сообщения ЛК %s: %s', message_id, e, exc_info=True)
+            log_lk_failure('Ошибка при получении сообщения ЛК %s', message_id, error=e)
             return {}
 
 

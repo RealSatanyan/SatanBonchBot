@@ -1,7 +1,7 @@
 """Сервис загрузки расписания всех групп (задача 4.1, шаг 12b).
 
 Извлечён из main.py без изменения поведения. Содержит:
-- `all_groups_timetable_with_progress` — загрузка расписания всех групп с tqdm-прогрессом;
+- `all_groups_timetable_with_progress` — загрузка расписания всех групп с прогрессом;
 - `send_progress_update` — отправка прогресса конкретному пользователю;
 - `progress_updater` — фоновый цикл рассылки прогресса;
 - `get_all_groups_timetable` — главная точка: кэш в памяти + JSON + TTL-рефреш;
@@ -56,7 +56,6 @@ async def all_groups_timetable_with_progress(api):
     """
     from datetime import datetime
     import aiohttp
-    from tqdm.asyncio import tqdm_asyncio
 
     start = datetime.now()
 
@@ -92,9 +91,9 @@ async def all_groups_timetable_with_progress(api):
                 break
             tracked_tasks = [track_progress(api.get_timetable(session, '1', group_id))
                              for group_id, _ in pending]
-            results = await tqdm_asyncio.gather(*tracked_tasks,
-                desc=f'Загрузка групп (проход {pass_num + 1})', unit=' Групп',
-                bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt} | {rate_fmt}{postfix}')
+            # Без tqdm: его прогресс-бар шёл в stderr, то есть в docker logs.
+            # Прогресс для пользователя — timetable_progress (track_progress выше).
+            results = await asyncio.gather(*tracked_tasks)
 
             still_failed = []
             for (group_id, group_name), result in zip(pending, results):
@@ -306,8 +305,8 @@ async def _refresh_timetable_quietly() -> None:
     try:
         await get_all_groups_timetable(force_reload=True)
         logging.info("Фоновое обновление расписания групп завершено")
-    except Exception:
-        logging.warning("Фоновое обновление расписания не удалось", exc_info=True)
+    except Exception as e:
+        lk_client.log_lk_failure("Фоновое обновление расписания не удалось", error=e)
 
 
 def _group_redetect_every_ticks(refresh_hours: float, redetect_hours: float) -> int:

@@ -1,6 +1,6 @@
 """Тесты timetable_service: кэш расписания всех групп, TTL, прогресс.
 
-Сеть и tqdm замоканы: get_timetable_api и all_groups_timetable_with_progress
+Сеть замокана: get_timetable_api и all_groups_timetable_with_progress
 подменяются фейками. Изменяемое состояние сервиса изолируется фикстурой
 reset_timetable_service.
 """
@@ -242,17 +242,11 @@ class _FakeAiohttpSession:
 
 def test_all_groups_timetable_with_progress_collects_all_groups(monkeypatch, reset_timetable_service):
     import aiohttp
-    import tqdm.asyncio
 
     ts = reset_timetable_service
     monkeypatch.setattr(aiohttp, "ClientSession", _FakeAiohttpSession)
     monkeypatch.setattr(aiohttp, "TCPConnector", lambda **kw: object())
     monkeypatch.setattr(ts.TimetableBonchAPI, "save_to_json", staticmethod(lambda *a, **kw: None))
-
-    async def _fake_gather(*tasks, **kwargs):
-        return await asyncio.gather(*tasks)
-
-    monkeypatch.setattr(tqdm.asyncio.tqdm_asyncio, "gather", _fake_gather)
 
     result = asyncio.run(ts.all_groups_timetable_with_progress(_FakeTimetableAPI()))
 
@@ -264,7 +258,6 @@ def test_all_groups_timetable_with_progress_logs_one_summary_line(monkeypatch, c
     """Рефреш (~412 групп раз в 6 ч) пишет ОДНУ INFO-строку итога: загружено /
     не загрузилось / без расписания / время — и ни одного WARNING по группам."""
     import aiohttp
-    import tqdm.asyncio
 
     ts = reset_timetable_service
 
@@ -276,13 +269,9 @@ def test_all_groups_timetable_with_progress_logs_one_summary_line(monkeypatch, c
             return {"1": [{"Предмет": "Физика"}], "2": "Ошибка сервера",
                     "3": "Расписание не найдено"}[group_id]
 
-    async def _fake_gather(*tasks, **kwargs):
-        return await asyncio.gather(*tasks)
-
     monkeypatch.setattr(aiohttp, "ClientSession", _FakeAiohttpSession)
     monkeypatch.setattr(aiohttp, "TCPConnector", lambda **kw: object())
     monkeypatch.setattr(ts.TimetableBonchAPI, "save_to_json", staticmethod(lambda *a, **kw: None))
-    monkeypatch.setattr(tqdm.asyncio.tqdm_asyncio, "gather", _fake_gather)
     monkeypatch.setattr(ts.asyncio, "sleep", _no_sleep)  # пауза 20 с между проходами
 
     with caplog.at_level(logging.INFO):
@@ -292,6 +281,22 @@ def test_all_groups_timetable_with_progress_logs_one_summary_line(monkeypatch, c
     assert len(infos) == 1
     assert "загружено 1, не загрузилось 1, без расписания 1" in infos[0]
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_all_groups_timetable_with_progress_prints_no_progress_bar(monkeypatch, capsys, reset_timetable_service):
+    """Прогресс-бар tqdm уходил в stderr — то есть в docker logs, строкой на
+    каждый проход по ~412 группам. Прогресс для пользователя и так идёт
+    через timetable_progress."""
+    import aiohttp
+
+    ts = reset_timetable_service
+    monkeypatch.setattr(aiohttp, "ClientSession", _FakeAiohttpSession)
+    monkeypatch.setattr(aiohttp, "TCPConnector", lambda **kw: object())
+    monkeypatch.setattr(ts.TimetableBonchAPI, "save_to_json", staticmethod(lambda *a, **kw: None))
+
+    asyncio.run(ts.all_groups_timetable_with_progress(_FakeTimetableAPI()))
+
+    assert capsys.readouterr().err == ""
 
 
 # --- A.3: фоновый рефреш + переопределение групп -----------------------------
