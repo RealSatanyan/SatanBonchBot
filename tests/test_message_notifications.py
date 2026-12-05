@@ -8,6 +8,7 @@ import asyncio
 from datetime import date
 from types import SimpleNamespace
 
+from satanbonchbot import lesson_controller
 from satanbonchbot import lk_messages
 from satanbonchbot import messages_service
 from satanbonchbot.messages_service import  check_new_messages_for_user
@@ -173,8 +174,8 @@ def test_expired_session_relogs_in_once_and_notifies_from_retry(monkeypatch, tem
     db.set_last_seen_message_id(1, "m1")
     fake_bot = _FakeBot()
     monkeypatch.setattr(messages_service, "bot", fake_bot)
-    monkeypatch.setattr(lk_messages, "decrypt_password", lambda p: "plain-pw")
-    monkeypatch.setattr(lk_messages, "_relogin_failed_at", {})
+    monkeypatch.setattr(lesson_controller, "decrypt_password", lambda p: "plain-pw")
+    monkeypatch.setattr(lesson_controller, "_relogin_failed_at", {})
 
     class _DeadApi:
         cookies = "dead-cookie"  # куки есть — get_message_api им верит

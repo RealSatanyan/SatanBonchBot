@@ -175,7 +175,14 @@ async def perform_login(user_id: int, email: str, password: str) -> bool:
         if not ok:
             return False
         lk_client.apis[user_id] = api
-        lesson_controller.controllers[user_id] = LessonController(api, bot, user_id)
+        controller = lesson_controller.controllers.get(user_id)
+        if controller is None:
+            lesson_controller.controllers[user_id] = LessonController(api, bot, user_id)
+        else:
+            # Цикл автоотметки уже есть (например, ждёт входа после мёртвой
+            # сессии) — отдаём ему новый клиент. Новый контроллер рядом оставил бы
+            # старый цикл сиротой: отметки и «✅» шли бы дважды.
+            controller.api = api
         db.cursor.execute('SELECT user_id FROM users WHERE user_id = ?', (user_id,))
         existing = db.cursor.fetchone()
         encrypted_password = encrypt_password(password)

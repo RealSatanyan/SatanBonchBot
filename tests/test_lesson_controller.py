@@ -7,6 +7,7 @@
 import asyncio
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -451,6 +452,116 @@ def test_reauthenticate_raises_when_login_fails(monkeypatch, temp_db, reset_regi
 
     with pytest.raises(ValueError):
         asyncio.run(c.reauthenticate())
+
+
+def _add_user_with_messages_off(user_id=1):
+    """Пользователь в БД с ВЫКЛЮЧЕННЫМИ уведомлениями о письмах: опрос писем
+    (и его повторный вход) его не трогает — мёртвую сессию видит только
+    автоотметка."""
+    db.cursor.execute(
+        "INSERT INTO users (user_id, email, password) VALUES (?, ?, ?)",
+        (user_id, "user@sut.ru", "encrypted"),
+    )
+    db.conn.commit()
+    db.set_notify_messages_enabled(user_id, False)
+
+
+def _new_clients(monkeypatch, *clients):
+    """relogin строит клиента через lk_client.DebuggableBonchAPI() — отдаём
+    заготовленные по очереди. Возвращает список выданных (= попыток входа)."""
+    queue, issued = list(clients), []
+
+    def _factory():
+        issued.append(queue.pop(0))
+        return issued[-1]
+
+    monkeypatch.setattr(lk_client, "DebuggableBonchAPI", _factory)
+    monkeypatch.setattr(lesson_controller, "decrypt_password", lambda p: "plain-pw")
+    return issued
+
+
+class _LessonTime(datetime):
+    """Часы цикла автоотметки: всегда вторник 09:30 — идёт 1-я пара."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2026, 5, 19, 9, 30)
+
+
+def _run_loop(monkeypatch, controller, ticks):
+    """Крутит настоящий цикл start_lesson ровно `ticks` минутных тиков —
+    на каждом тике ровно одна пауза, она и останавливает цикл."""
+    sleeps = []
+
+    async def _sleep(sec):
+        sleeps.append(sec)
+        if len(sleeps) >= ticks:
+            controller.is_running = False
+
+    monkeypatch.setattr(lesson_controller, "asyncio", SimpleNamespace(sleep=_sleep))
+    monkeypatch.setattr(lesson_controller, "datetime", _LessonTime)
+    controller.is_running = True
+    asyncio.run(controller.start_lesson())
+
+
+def test_reauthenticate_twice_within_backoff_logs_in_once(monkeypatch, temp_db, reset_registries):
+    """Неверный или сменившийся пароль: переавторизация не входит в ЛК чаще
+    раза в RELOGIN_BACKOFF_SEC — та же пауза, что у повторного входа писем."""
+    _add_user_with_messages_off()
+    failing = type("_FailingLoginApi", (_FakeApi,), {"login_result": False})
+    issued = _new_clients(monkeypatch, failing(), failing())
+    c = _controller(api=_FakeApi(), bot=_FakeBot())
+
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            asyncio.run(c.reauthenticate())
+
+    assert len(issued) == 1
+
+
+def test_expired_session_relogs_in_once_then_clicks_next_tick(monkeypatch, temp_db, reset_registries):
+    """Прод, 23.11–05.12: сессия владельца была мертва, а уведомления о письмах
+    (и с ними повторный вход опроса писем) — не у всех. Автоотметка сама:
+    gate поймал SessionExpired — один вход, на следующем тике — клик."""
+    _notify(monkeypatch, enabled=False)
+    _add_user_with_messages_off()
+    dead = _FakeApi(current_details=lk_client.SessionExpired("Session expired - ERR_MSG from LK."))
+    fresh = _FakeApi(click_result=1, current_details=_lesson_details())
+    issued = _new_clients(monkeypatch, fresh)
+    bot = _FakeBot()
+    c = _controller(api=dead, bot=bot)
+    lesson_controller.controllers[1] = c
+
+    _run_loop(monkeypatch, c, ticks=2)
+
+    assert issued == [fresh]
+    assert fresh.logged_in == ("user@sut.ru", "plain-pw")
+    assert c.api is fresh and lk_client.apis[1] is fresh
+    assert fresh.click_calls == 1
+    assert [text for _, text in bot.sent] == ["✅ Автоотметка: отметка выполнена."]
+
+
+def test_failed_relogin_keeps_loop_alive_warns_once_logs_in_once(monkeypatch, temp_db, reset_registries):
+    """Регрессия: одна неудачная переавторизация (ЛК или прокси не ответил в
+    момент входа) ставила is_running=False — автоотметка молча стояла до
+    ручного /login. Теперь цикл живёт: вход не чаще раза в 6 ч, пользователю —
+    одно предупреждение, а не по сообщению на тик."""
+    _notify(monkeypatch, enabled=False)
+    _add_user_with_messages_off()
+    dead = _FakeApi(current_details=lk_client.SessionExpired("Session expired - ERR_MSG from LK."))
+    failing = type("_FailingLoginApi", (_FakeApi,), {"login_result": False})
+    issued = _new_clients(monkeypatch, failing(), failing(), failing())
+    bot = _FakeBot()
+    c = _controller(api=dead, bot=bot)
+    lesson_controller.controllers[1] = c
+
+    _run_loop(monkeypatch, c, ticks=3)
+
+    assert dead.current_details_calls == 3  # все три тика дошли до gate
+    assert len(issued) == 1
+    assert len(bot.sent) == 1
+    assert bot.sent[0][1].startswith("⚠️")
+    assert "/login" in bot.sent[0][1]
 
 
 # --- dump_timetable_snapshot / capture_debug_artifacts -----------------------

@@ -77,6 +77,21 @@ def test_perform_login_success_registers_and_persists(monkeypatch, temp_db, rese
     assert row[0] == "user@sut.ru"
 
 
+def test_perform_login_hands_new_client_to_running_autoclick_loop(monkeypatch, temp_db, reset_registries):
+    """/login при живом цикле автоотметки (например, он ждёт входа после
+    мёртвой сессии) не заводит второй контроллер рядом: старый цикл продолжил
+    бы работать сиротой, и отметки с «✅» шли бы дважды."""
+    _patch_api(monkeypatch, login_result=True)
+    running = lesson_controller.LessonController(api=object(), bot=None, user_id=555)
+    running.is_running = True
+    lesson_controller.controllers[555] = running
+
+    assert asyncio.run(perform_login(555, "user@sut.ru", "secret")) is True
+
+    assert lesson_controller.controllers[555] is running
+    assert running.api is lk_client.apis[555]
+
+
 def test_perform_login_stores_password_encrypted(monkeypatch, temp_db, reset_registries):
     _patch_api(monkeypatch, login_result=True)
 

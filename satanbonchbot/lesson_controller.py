@@ -2,7 +2,9 @@
 
 Извлечён из main.py без изменения поведения. Содержит:
 - `LessonController` — управляет фоновым циклом автоотметки и напоминаниями;
-- `controllers` — реестр контроллеров {user_id: LessonController}.
+- `controllers` — реестр контроллеров {user_id: LessonController};
+- `relogin` — повторный вход в ЛК при мёртвой сессии с бэкоффом 6 ч, общий
+  для цикла автоотметки и lk_messages.fresh_call (письма, файлы, расписание).
 
 Направление зависимостей: lesson_controller -> lk_client / config / db /
 security (вниз по слоям). Разделяемое изменяемое состояние lk_client.apis
@@ -12,6 +14,7 @@ security (вниз по слоям). Разделяемое изменяемое
 """
 import asyncio
 import logging
+import time as time_module
 from datetime import datetime, time
 from pathlib import Path
 from typing import Optional
@@ -38,6 +41,54 @@ MOSCOW_TZ = pytz.timezone('Europe/Moscow')
 # прежде чем пользователя предупредят — один раз на пару (_note_gate_failure).
 LK_DOWN_ALERT_TICKS = 2
 
+# После неудачного повторного входа следующий — не раньше чем через 6 ч:
+# login() отдаёт False и на неверный пароль, и на сбой сети, поэтому это
+# пауза, а не удаление пользователя. {user_id: time_module.monotonic() неудачи}.
+# Бэкофф один на пользователя: кто бы ни заметил мёртвую сессию (цикл
+# автоотметки или fresh_call), с неверным паролем бот входит в ЛК не чаще
+# раза в 6 ч.
+RELOGIN_BACKOFF_SEC = 6 * 3600
+_relogin_failed_at: dict[int, float] = {}
+
+RELOGIN_FAILED_TEXT = (
+    "⚠️ Сессия ЛК истекла, а войти заново не получилось — автоотметка сейчас не работает. "
+    "Бот сам попробует войти снова позже (не чаще раза в 6 ч). "
+    "Если менял пароль от ЛК — выполни /login."
+)
+
+
+async def relogin(user_id: int) -> Optional[lk_client.DebuggableBonchAPI]:
+    """
+    Заново входит в ЛК НОВЫМ клиентом, когда сессия мертва (SessionExpired).
+
+    Удачно — подменяет клиент в lk_client.apis и в контроллере автоотметки
+    (если он есть) и возвращает его. Неудачно — None и бэкофф
+    RELOGIN_BACKOFF_SEC; пока он идёт, сразу None, без запроса в ЛК.
+
+    Живёт здесь, а не в lk_messages: его зовут и цикл автоотметки, и
+    lk_messages.fresh_call, а lesson_controller домен сообщений не импортирует.
+    """
+    failed_at = _relogin_failed_at.get(user_id)
+    if failed_at is not None and time_module.monotonic() - failed_at < RELOGIN_BACKOFF_SEC:
+        return None
+    db.cursor.execute('SELECT email, password FROM users WHERE user_id = ?', (user_id,))
+    result = db.cursor.fetchone()
+    if not result:
+        return None
+    email, password = result
+    api = lk_client.DebuggableBonchAPI()
+    if not await api.login(email, decrypt_password(password)):
+        _relogin_failed_at[user_id] = time_module.monotonic()
+        logging.warning("Повторный вход в ЛК для %s не удался — следующая попытка через %s ч",
+                        user_id, RELOGIN_BACKOFF_SEC // 3600)
+        return None
+    lk_client.apis[user_id] = api
+    controller = controllers.get(user_id)
+    if controller is not None:
+        controller.api = api
+    logging.info("Сессия ЛК пользователя %s была мертва — вошёл заново", user_id)
+    return api
+
 
 class LessonController:
     def __init__(self, api, bot, user_id):
@@ -55,6 +106,9 @@ class LessonController:
         self._gate_failures = 0
         self._lk_down_alerted_key: Optional[str] = None
         self._lk_back_key: Optional[str] = None  # пара, в которой уже сказали «ЛК снова отвечает»
+        # Мёртвый клиент, о котором уже предупредили «войти заново не вышло»
+        # (см. _warn_relogin_failed).
+        self._relogin_warned_api = None
 
         # Интервалы пар (начало и конец)
         self.lesson_intervals = LESSON_INTERVALS
@@ -334,16 +388,18 @@ class LessonController:
             except ValueError as e:
                 # Обрабатываем ошибку истекшей сессии
                 if "Session expired" in str(e) or "login=no" in str(e):
-                    logging.warning(f"Сессия истекла для пользователя {self.user_id}. Попытка переавторизации...")
+                    # Мёртвая сессия (gate, напоминание или клик) — входим заново сами,
+                    # у любого пользователя: уведомления о письмах тут ни при чём.
+                    # relogin логирует итог и держит бэкофф 6 ч. Не вышло — цикл НЕ
+                    # останавливаем: раньше одна неудача (ЛК или прокси не ответил в
+                    # момент входа) гасила автоотметку до ручного /login, и она молча
+                    # стояла днями.
                     try:
-                        # Пытаемся переавторизоваться
                         await self.reauthenticate()
-                        logging.info(f"Переавторизация успешна для пользователя {self.user_id}")
                     except Exception as reauth_error:
-                        logging.error(f"Ошибка переавторизации для пользователя {self.user_id}: {reauth_error}")
-                        await self.bot.send_message(self.user_id, "⚠️ Ваша сессия истекла. Пожалуйста, выполните /login для повторной авторизации.")
-                        self.is_running = False
-                        break
+                        if not isinstance(reauth_error, ValueError):
+                            logging.error("Повторный вход в ЛК для user_id=%s упал", self.user_id, exc_info=True)
+                        await self._warn_relogin_failed()
                 else:
                     if "LK group not defined" in str(e):
                         logging.error("В ЛК не назначена группа для пользователя %s — автоклик невозможен.", self.user_id)
@@ -399,25 +455,34 @@ class LessonController:
 
     async def reauthenticate(self):
         """
-        Переавторизует пользователя при истечении сессии.
-        """
-        db.cursor.execute('SELECT email, password FROM users WHERE user_id = ?', (self.user_id,))
-        result = db.cursor.fetchone()
-        if not result:
-            raise ValueError(f"Не найдены данные для переавторизации пользователя {self.user_id}")
+        Переавторизует пользователя при истечении сессии — через relogin: новый
+        клиент и бэкофф 6 ч после неудачи, общий с fresh_call. Не вышло (нет
+        данных, login() отказал, бэкофф ещё идёт) — ValueError.
 
-        email, password = result
-        password = decrypt_password(password)
-        # Создаем новый экземпляр API и авторизуемся
-        lk_client.apis[self.user_id] = lk_client.DebuggableBonchAPI()
-        if not await lk_client.apis[self.user_id].login(email, password):
-            # Раньше bool от login() отбрасывался: неудачный релогин (сменившийся
-            # пароль, сбой ЛК) молча считался успехом, start_lesson() рапортовал
-            # "Переавторизация успешна" и цикл ловил тот же Session expired
-            # каждую минуту заново, никогда не доходя до уведомления про /login.
+        Новый клиент кладётся в реестр только после удачного входа: раньше
+        неавторизованный клиент оставался в lk_client.apis, и get_message_api
+        входил им заново на каждом опросе писем — без всякой паузы.
+        """
+        api = await relogin(self.user_id)
+        if api is None:
             raise ValueError(f"Переавторизация не удалась для пользователя {self.user_id}")
-        # Обновляем ссылку на API в контроллере
-        self.api = lk_client.apis[self.user_id]
+        # relogin подменил клиент у контроллера из реестра; этот мог там уже не числиться.
+        self.api = api
+
+    async def _warn_relogin_failed(self) -> None:
+        """
+        Сессия мертва, а войти заново не вышло: одно предупреждение на мёртвый
+        клиент. Пока self.api тот же, тики его не повторяют; удачный вход
+        (здесь, в fresh_call или через /login) меняет self.api — и следующая
+        такая беда снова придёт с предупреждением.
+        """
+        if self._relogin_warned_api is self.api:
+            return
+        self._relogin_warned_api = self.api
+        try:
+            await self.bot.send_message(self.user_id, RELOGIN_FAILED_TEXT)
+        except Exception as e:
+            logging.warning("Не удалось предупредить user_id=%s, что войти в ЛК не вышло: %s", self.user_id, e)
 
     async def dump_timetable_snapshot(self, reason: str) -> Optional[Path]:
         """

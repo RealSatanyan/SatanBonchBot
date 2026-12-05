@@ -78,8 +78,8 @@ def _patch_relogin(monkeypatch, login_result):
         return api
 
     monkeypatch.setattr(lk_client, "DebuggableBonchAPI", _new_api)
-    monkeypatch.setattr(lk_messages, "decrypt_password", lambda p: "plain-pw")
-    monkeypatch.setattr(lk_messages, "_relogin_failed_at", {})
+    monkeypatch.setattr(lesson_controller, "decrypt_password", lambda p: "plain-pw")
+    monkeypatch.setattr(lesson_controller, "_relogin_failed_at", {})
     return created
 
 
@@ -94,7 +94,7 @@ def test_relogin_failure_blocks_for_six_hours_then_retries(monkeypatch, temp_db,
     assert len(created) == 1
 
     assert lk_messages.RELOGIN_BACKOFF_SEC == 6 * 3600
-    lk_messages._relogin_failed_at[1] -= lk_messages.RELOGIN_BACKOFF_SEC  # прошло 6 ч
+    lesson_controller._relogin_failed_at[1] -= lk_messages.RELOGIN_BACKOFF_SEC  # прошло 6 ч
     assert asyncio.run(lk_messages.relogin(1)) is None
     assert len(created) == 2
     assert created[1].login_calls == [("user@sut.ru", "plain-pw")]

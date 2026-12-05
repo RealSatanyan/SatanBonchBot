@@ -85,7 +85,8 @@ def reset_rate_limit():
 @pytest.fixture
 def reset_registries():
     """
-    Изолирует реестры lk_client.apis и lesson_controller.controllers.
+    Изолирует реестры lk_client.apis и lesson_controller.controllers и бэкофф
+    повторного входа (lesson_controller._relogin_failed_at).
 
     perform_login / auto_login_user регистрируют в них API-инстансы и
     контроллеры; фикстура восстанавливает исходное содержимое после теста.
@@ -97,6 +98,7 @@ def reset_registries():
     controllers_backup = dict(lesson_controller.controllers)
     lk_client.apis.clear()
     lesson_controller.controllers.clear()
+    lesson_controller._relogin_failed_at.clear()
     try:
         yield
     finally:
@@ -104,6 +106,7 @@ def reset_registries():
         lk_client.apis.update(apis_backup)
         lesson_controller.controllers.clear()
         lesson_controller.controllers.update(controllers_backup)
+        lesson_controller._relogin_failed_at.clear()
 
 
 @pytest.fixture

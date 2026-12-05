@@ -6,8 +6,8 @@
 `DebuggableBonchAPI` — это методы самого клиента.
 
 Направление зависимостей: lk_messages -> lk_client (вниз по слою L3) и
-lesson_controller (relogin подменяет клиент в контроллере автоотметки).
-Ни тот, ни другой домен сообщений НЕ импортирует — цикла нет. `apis` и
+lesson_controller (там живёт relogin: повторный вход общий для сообщений и
+автоотметки). Ни тот, ни другой домен сообщений НЕ импортирует — цикла нет. `apis` и
 `_lk_fetch` берутся модуль-квалифицированно (`lk_client.apis` мутируется
 на месте).
 """
@@ -15,17 +15,16 @@ lesson_controller (relogin подменяет клиент в контролле
 import logging
 import os
 import re
-import time as time_module
 from typing import Optional
 
 import aiohttp
 import aiofiles
 
 from satanbonchbot import db
-from satanbonchbot import lesson_controller
 from satanbonchbot import lk_client
 from satanbonchbot import parsers
 from satanbonchbot.config import  BROWSER_HEADERS
+from satanbonchbot.lesson_controller import  RELOGIN_BACKOFF_SEC, relogin
 from satanbonchbot.security import  decrypt_password
 from satanbonchbot.lk_client import  DebuggableBonchAPI
 
@@ -78,43 +77,6 @@ async def get_message_api(user_id: int) -> Optional[DebuggableBonchAPI]:
             return None
 
     return existing_api
-
-
-# После неудачного повторного входа следующий — не раньше чем через 6 ч:
-# login() отдаёт False и на неверный пароль, и на сбой сети, поэтому это
-# пауза, а не удаление пользователя. {user_id: time_module.monotonic() неудачи}.
-RELOGIN_BACKOFF_SEC = 6 * 3600
-_relogin_failed_at: dict[int, float] = {}
-
-
-async def relogin(user_id: int) -> Optional[DebuggableBonchAPI]:
-    """
-    Заново входит в ЛК НОВЫМ клиентом, когда сессия мертва (SessionExpired).
-
-    Удачно — подменяет клиент в lk_client.apis и в контроллере автоотметки
-    (если он есть) и возвращает его. Неудачно — None и бэкофф
-    RELOGIN_BACKOFF_SEC; пока он идёт, сразу None.
-    """
-    failed_at = _relogin_failed_at.get(user_id)
-    if failed_at is not None and time_module.monotonic() - failed_at < RELOGIN_BACKOFF_SEC:
-        return None
-    db.cursor.execute('SELECT email, password FROM users WHERE user_id = ?', (user_id,))
-    result = db.cursor.fetchone()
-    if not result:
-        return None
-    email, password = result
-    api = lk_client.DebuggableBonchAPI()
-    if not await api.login(email, decrypt_password(password)):
-        _relogin_failed_at[user_id] = time_module.monotonic()
-        logging.warning("Повторный вход в ЛК для %s не удался — следующая попытка через %s ч",
-                        user_id, RELOGIN_BACKOFF_SEC // 3600)
-        return None
-    lk_client.apis[user_id] = api
-    controller = lesson_controller.controllers.get(user_id)
-    if controller is not None:
-        controller.api = api
-    logging.info("Сессия ЛК пользователя %s была мертва — вошёл заново", user_id)
-    return api
 
 
 async def fresh_call(user_id: int, call):
