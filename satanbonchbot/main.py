@@ -79,9 +79,10 @@ async def auto_login_all_users():
             success = await auto_login_user(user_id)
             if success:
                 logging.info(f"✅ Пользователь {user_id} авторизован, запуск автокликалки...")
-                await auto_start_lesson(user_id)
             else:
                 logging.warning(f"❌ Не удалось автоматически авторизовать пользователя {user_id} при старте бота.")
+            # И без входа: цикл автоотметки войдёт сам, когда пройдёт пауза.
+            await auto_start_lesson(user_id)
         except Exception as e:
             logging.error(f"❌ Ошибка при авторизации пользователя {user_id}: {e}", exc_info=True)
         

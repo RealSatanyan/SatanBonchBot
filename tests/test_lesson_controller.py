@@ -14,6 +14,8 @@ import pytest
 from satanbonchbot import db
 from satanbonchbot import lesson_controller
 from satanbonchbot import lk_client
+from satanbonchbot import login_service
+from satanbonchbot import main
 from satanbonchbot.lesson_controller import  LessonController
 
 
@@ -489,13 +491,16 @@ class _LessonTime(datetime):
         return datetime(2026, 5, 19, 9, 30)
 
 
-def _run_loop(monkeypatch, controller, ticks):
+def _run_loop(monkeypatch, controller, ticks, clock=None):
     """Крутит настоящий цикл start_lesson ровно `ticks` минутных тиков —
-    на каждом тике ровно одна пауза, она и останавливает цикл."""
+    на каждом тике ровно одна пауза, она и останавливает цикл. Часы паузы
+    повторного входа (фикстура relogin_clock) идут вместе с паузами цикла."""
     sleeps = []
 
     async def _sleep(sec):
         sleeps.append(sec)
+        if clock is not None:
+            clock[0] += sec
         if len(sleeps) >= ticks:
             controller.is_running = False
 
@@ -563,6 +568,79 @@ def test_failed_relogin_keeps_loop_alive_warns_once_logs_in_once(monkeypatch, te
     assert len(bot.sent) == 1
     assert bot.sent[0][1].startswith("⚠️")
     assert "/login" in bot.sent[0][1]
+
+
+# --- вход на старте бота не удался: цикл автоотметки всё равно идёт ---------
+
+_FailingLoginApi = type("_FailingLoginApi", (_FakeApi,), {"login_result": False})
+
+
+def _start_bot_with_failing_login(monkeypatch, *clients):
+    """Старт бота (main.auto_login_all_users) для пользователя с включённой
+    автоотметкой. Клиенты ЛК выдаются по очереди — первый для входа на
+    старте. Возвращает (выданные клиенты, фейк-бот контроллера)."""
+    _add_user_with_messages_off()
+    issued = _new_clients(monkeypatch, *clients)
+    monkeypatch.setattr(login_service, "decrypt_password", lambda p: "plain-pw")
+    bot = _FakeBot()
+    monkeypatch.setattr(login_service, "bot", bot)
+    monkeypatch.setattr(main, "LK_LOGIN_DELAY_SEC", 0)
+    monkeypatch.setattr(main, "LK_LOGIN_JITTER_SEC", 0)
+    return issued, bot
+
+
+def test_startup_login_failure_still_runs_loop_that_logs_in_later_and_clicks(
+        monkeypatch, temp_db, reset_registries, relogin_clock):
+    """Прод: вход на старте не удался (ЛК или прокси не ответил) — и цикла
+    автоотметки у пользователя не было до следующего перезапуска бота, хотя
+    автоотметка включена. Теперь цикл запущен и без входа: когда пройдёт
+    пауза (сбой — 5 минут), он сам входит и на следующем тике отмечает пару."""
+    _notify(monkeypatch, enabled=False)
+    fresh = _FakeApi(click_result=1, current_details=_lesson_details())
+    issued, bot = _start_bot_with_failing_login(monkeypatch, _FailingLoginApi(), fresh)
+
+    asyncio.run(main.auto_login_all_users())
+
+    c = lesson_controller.controllers[1]
+    assert c.is_running and c.task is not None
+    _run_loop(monkeypatch, c, ticks=7, clock=relogin_clock)  # 5 минут паузы + вход + клик
+
+    assert issued[1:] == [fresh]  # после входа на старте — ровно один, после паузы
+    assert c.api is fresh and lk_client.apis[1] is fresh
+    assert fresh.click_calls == 1
+    assert [text for _, text in bot.sent] == ["✅ Автоотметка: отметка выполнена."]
+
+
+@pytest.mark.parametrize("login_again", ["slash_login", "auto_login"])
+def test_login_after_failed_startup_leaves_exactly_one_running_loop(
+        monkeypatch, temp_db, reset_registries, login_again):
+    """Вход на старте не удался, автологин из меню — тоже, потом вход удался
+    (/login или автологин из меню). Раньше контроллер создавался без start(),
+    и автоотметка молчала; а контроллер, выброшенный из реестра неудачным
+    автологином, оставил бы цикл сиротой, и вход запустил бы рядом второй."""
+    fresh = _FakeApi()
+    _start_bot_with_failing_login(monkeypatch, _FailingLoginApi(), _FailingLoginApi(), fresh)
+    loops = []
+
+    async def _loop(self):
+        loops.append(self)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(LessonController, "start_lesson", _loop)
+
+    async def scenario():
+        await main.auto_login_all_users()
+        assert await login_service.auto_login_user(1) is False
+        if login_again == "slash_login":
+            assert await login_service.perform_login(1, "user@sut.ru", "plain-pw") is True
+        else:
+            assert await login_service.auto_login_user(1) is True
+        await asyncio.sleep(0)  # запущенные циклы делают первый шаг
+
+    asyncio.run(scenario())
+
+    assert loops == [lesson_controller.controllers[1]]
+    assert loops[0].api is fresh and loops[0].is_running
 
 
 # --- dump_timetable_snapshot / capture_debug_artifacts -----------------------

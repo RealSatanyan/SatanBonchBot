@@ -109,6 +109,28 @@ async def detect_user_group(user_id: int, api) -> None:
         lk_client.log_lk_failure("Не удалось определить группу пользователя %s", user_id, error=e)
 
 
+def _hand_over(user_id: int, api) -> None:
+    """
+    Вход удался: клиент — в реестр и циклу автоотметки, пауза повторного входа
+    после прошлой неудачи снята (иначе сессия, умершая после входа, ждала бы её
+    конца). Контроллер один на пользователя: есть — получает новый клиент (новый
+    рядом оставил бы старый цикл сиротой: отметки и «✅» шли бы дважды), нет —
+    создаётся. Автоотметка включена (autoclick_enabled) — цикл запускается:
+    раньше контроллер из /login или автологина оставался без start(), и
+    автоотметка молчала до перезапуска бота. start() идемпотентен — второго
+    цикла не будет.
+    """
+    lk_client.apis[user_id] = api
+    lesson_controller._relogin_paused_until.pop(user_id, None)
+    controller = lesson_controller.controllers.get(user_id)
+    if controller is None:
+        controller = lesson_controller.controllers[user_id] = LessonController(api, bot, user_id)
+    else:
+        controller.api = api
+    if get_autoclick_enabled(user_id) and controller.start():
+        logging.info("Автокликалка запущена для пользователя %s.", user_id)
+
+
 async def auto_login_user(user_id):
     """
     Автоматически авторизует пользователя, если он есть в базе данных.
@@ -128,8 +150,7 @@ async def auto_login_user(user_id):
         api.user_id = user_id  # в логах login() — user_id, не email
         lk_client.apis[user_id] = api
         if await api.login(email, password):
-            lesson_controller._relogin_paused_until.pop(user_id, None)  # см. perform_login
-            lesson_controller.controllers[user_id] = LessonController(api, bot, user_id)  # Передаем bot и user_id
+            _hand_over(user_id, api)
 
             # Определяем группу (C.0) и уточняем FIRST_DAY (см. _detect_first_day)
             # на каждом логине, а не только пока группа неизвестна: иначе для
@@ -143,17 +164,26 @@ async def auto_login_user(user_id):
         # Неверный пароль или ЛК не пустил — ожидаемо: login() уже записал
         # причину одной строкой WARNING. Раньше здесь бросался ValueError
         # («auto_login_failed») и уходил в лог с трассировкой и email.
+        # Пауза — как после неудачного relogin: цикл автоотметки не войдёт
+        # снова сразу же, а подождёт 6 ч (ЛК отверг пароль) или 5 минут.
+        lesson_controller.pause_relogin(user_id, api)
     except Exception as e:
         logging.error("❌ Ошибка автоматической авторизации для пользователя %s: %s", user_id, e, exc_info=True)
-    # Удаляем частично созданные объекты при ошибке
+    # Убираем неавторизованный клиент. Контроллер не трогаем: его цикл может
+    # уже работать (вход на старте не удался, цикл ждёт входа) — выброшенный из
+    # реестра, он остался бы сиротой, а следующий вход запустил бы рядом второй.
     lk_client.apis.pop(user_id, None)
-    lesson_controller.controllers.pop(user_id, None)
     return False
 
 async def auto_start_lesson(user_id):
     """
     Автоматически запускает автокликалку для пользователя при старте бота —
     но только если пользователь не выключил её вручную (autoclick_enabled).
+
+    Зовётся и когда вход на старте не удался: раньше такой пользователь
+    оставался без цикла автоотметки до следующего перезапуска бота. Теперь
+    цикл запускается без клиента (api=None) и входит сам через relogin, когда
+    пройдёт пауза после неудачи.
     """
     if not get_autoclick_enabled(user_id):
         logging.info(
@@ -161,10 +191,11 @@ async def auto_start_lesson(user_id):
             user_id,
         )
         return
-    if user_id in lesson_controller.controllers:  # Проверяем, есть ли контроллер для пользователя
-        controller = lesson_controller.controllers[user_id]
-        if controller.start():  # Запускаем, если ещё не запущена (идемпотентно)
-            logging.info("Автокликалка автоматически запущена для пользователя %s.", user_id)
+    controller = lesson_controller.controllers.get(user_id)
+    if controller is None:
+        controller = lesson_controller.controllers[user_id] = LessonController(None, bot, user_id)
+    if controller.start():  # Запускаем, если ещё не запущена (идемпотентно)
+        logging.info("Автокликалка автоматически запущена для пользователя %s.", user_id)
 
 
 async def perform_login(user_id: int, email: str, password: str) -> bool:
@@ -175,18 +206,7 @@ async def perform_login(user_id: int, email: str, password: str) -> bool:
         ok = await api.login(email, password)
         if not ok:
             return False
-        lk_client.apis[user_id] = api
-        # Пароль снова в порядке — пауза после прошлой неудачи (relogin) снята:
-        # иначе сессия, умершая после /login, ждала бы её конца без входа.
-        lesson_controller._relogin_paused_until.pop(user_id, None)
-        controller = lesson_controller.controllers.get(user_id)
-        if controller is None:
-            lesson_controller.controllers[user_id] = LessonController(api, bot, user_id)
-        else:
-            # Цикл автоотметки уже есть (например, ждёт входа после мёртвой
-            # сессии) — отдаём ему новый клиент. Новый контроллер рядом оставил бы
-            # старый цикл сиротой: отметки и «✅» шли бы дважды.
-            controller.api = api
+        _hand_over(user_id, api)
         db.cursor.execute('SELECT user_id FROM users WHERE user_id = ?', (user_id,))
         existing = db.cursor.fetchone()
         encrypted_password = encrypt_password(password)

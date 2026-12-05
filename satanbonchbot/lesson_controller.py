@@ -393,6 +393,10 @@ class LessonController:
         """
         while self.is_running:
             try:
+                if self.api is None:
+                    # Вход на старте бота не удался — клиента нет. Это та же
+                    # мёртвая сессия: ветка ниже входит через relogin с паузами.
+                    raise lk_client.SessionExpired("Session expired - клиента ЛК ещё нет")
                 await self._run_tick(datetime.now(MOSCOW_TZ))
                 await asyncio.sleep(60)  # Минутный тик для точного напоминания перед парой
             except ValueError as e:
