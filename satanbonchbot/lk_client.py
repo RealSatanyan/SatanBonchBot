@@ -149,6 +149,15 @@ class SessionExpired(ValueError):
 # Bot API принимает в sendDocument файлы до 50 МБ — больше незачем и скачивать.
 LK_FILE_MAX_BYTES = 50 * 1024 * 1024
 
+# ТСПУ замораживает соединение бота (сервер за рубежом) с российским прокси,
+# когда ответ переваливает примерно за 16 КБ: 06.12 файл на 5 МБ встал на
+# 16 083 байтах и висел до таймаута. Отправка в ЛК от этого не страдает
+# (300 КБ ушли), а куски по 12 КБ на свежих соединениях проходят за доли
+# секунды — поэтому файлы ЛК качаются кусками через Range.
+LK_FILE_PIECE_BYTES = 12 * 1024
+LK_FILE_PIECES_AT_ONCE = 16
+LK_FILE_PIECE_TRIES = 3
+
 # Заглушка мёртвой сессии вместо файла: та же, что вместо страниц, в любой из
 # двух кодировок (страницы ЛК — в cp1251).
 _SESSION_STUB_MARKERS = (b"login=no", ERR_MSG.encode("cp1251"), ERR_MSG.encode("utf-8"))
@@ -158,6 +167,18 @@ GROUP_FILES_URL = 'https://lk.sut.ru/cabinet/project/cabinet/forms/files_group_p
 
 class FileTooLarge(Exception):
     """Файл ЛК больше LK_FILE_MAX_BYTES — Telegram его не примет."""
+
+
+async def _read_whole_lk_file(response, url: str) -> bytearray:
+    """Файл ЛК одним ответом — не больше LK_FILE_MAX_BYTES, лишнее не читается."""
+    if (response.content_length or 0) > LK_FILE_MAX_BYTES:
+        raise FileTooLarge(f"{response.content_length} байт: {url}")
+    data = bytearray()
+    async for chunk in response.content.iter_chunked(64 * 1024):
+        data += chunk
+        if len(data) > LK_FILE_MAX_BYTES:
+            raise FileTooLarge(f"больше {LK_FILE_MAX_BYTES} байт: {url}")
+    return data
 
 
 class DebuggableBonchAPI(BonchAPI):
@@ -709,28 +730,52 @@ class DebuggableBonchAPI(BonchAPI):
         «Файлов группы»). Письмо при этом не открывается — прочитанным в ЛК
         оно не становится.
 
-        Читает не больше LK_FILE_MAX_BYTES, файл больше — FileTooLarge;
-        HTTP >= 400 — LKUnavailable; заглушка мёртвой сессии вместо файла —
-        SessionExpired. Без _lk_fetch: тот читает тело целиком и как текст.
+        Файл идёт кусками по LK_FILE_PIECE_BYTES (почему — там же), каждый
+        кусок — отдельное соединение. Читает не больше LK_FILE_MAX_BYTES,
+        файл больше — FileTooLarge; HTTP >= 400 — LKUnavailable; заглушка
+        мёртвой сессии вместо файла — SessionExpired. Без _lk_fetch: тот
+        читает тело целиком и как текст.
         """
-        headers = {**BROWSER_HEADERS, 'Referer': 'https://lk.sut.ru/cabinet/'}
-        # Не 40 с, как у страниц: до 50 МБ через прокси. sock_read ловит
-        # зависшую передачу, total — общий потолок.
-        timeout = aiohttp.ClientTimeout(total=300, sock_read=60)
+        # sock_read ловит зависший кусок, total — потолок для ЛК, отдавшего
+        # файл целиком.
+        timeout = aiohttp.ClientTimeout(total=300, sock_read=20)
         async with aiohttp.ClientSession(timeout=timeout, trust_env=True, headers=BROWSER_HEADERS, connector=aiohttp.TCPConnector(force_close=True)) as session:
-            async with session.get(url, cookies=self.cookies, headers=headers, proxy=None) as response:
-                if response.status >= 400:
-                    raise LKUnavailable(f"ЛК ответил {response.status} на файл {url}")
-                if (response.content_length or 0) > LK_FILE_MAX_BYTES:
-                    raise FileTooLarge(f"{response.content_length} байт: {url}")
-                data = bytearray()
-                async for chunk in response.content.iter_chunked(64 * 1024):
-                    data += chunk
-                    if len(data) > LK_FILE_MAX_BYTES:
-                        raise FileTooLarge(f"больше {LK_FILE_MAX_BYTES} байт: {url}")
+            data, total = await self._lk_file_piece(session, url, 0)
+            if total is not None:
+                if total > LK_FILE_MAX_BYTES:
+                    raise FileTooLarge(f"{total} байт: {url}")
+                starts = range(len(data), total, LK_FILE_PIECE_BYTES)
+                for i in range(0, len(starts), LK_FILE_PIECES_AT_ONCE):
+                    batch = starts[i:i + LK_FILE_PIECES_AT_ONCE]
+                    pieces = await asyncio.gather(*(self._lk_file_piece(session, url, s) for s in batch))
+                    for start, (piece, _) in zip(batch, pieces):
+                        if len(piece) != min(LK_FILE_PIECE_BYTES, total - start):
+                            raise LKUnavailable(f"ЛК прислал {len(piece)} байт вместо куска с {start}: {url}")
+                        data += piece
         if any(marker in data for marker in _SESSION_STUB_MARKERS):
             raise SessionExpired(f"Session expired - файл ЛК {url}: ERR_MSG/login=no")
         return bytes(data)
+
+    async def _lk_file_piece(self, session, url: str, start: int) -> tuple[bytearray, Optional[int]]:
+        """
+        Кусок файла ЛК с байта start и размер всего файла. ЛК, не понявший
+        Range, отдаёт файл целиком (200) — тогда размер None. Зависший кусок
+        запрашивается заново, всего до LK_FILE_PIECE_TRIES раз.
+        """
+        headers = {**BROWSER_HEADERS, 'Referer': 'https://lk.sut.ru/cabinet/',
+                   'Range': f'bytes={start}-{start + LK_FILE_PIECE_BYTES - 1}'}
+        for attempt in range(1, LK_FILE_PIECE_TRIES + 1):
+            try:
+                async with session.get(url, cookies=self.cookies, headers=headers, proxy=None) as response:
+                    if response.status >= 400:
+                        raise LKUnavailable(f"ЛК ответил {response.status} на файл {url}")
+                    if response.status != 206:
+                        return await _read_whole_lk_file(response, url), None
+                    total = int(response.headers.get('Content-Range', '').rpartition('/')[2])
+                    return bytearray(await response.read()), total
+            except (asyncio.TimeoutError, aiohttp.ClientError):
+                if attempt == LK_FILE_PIECE_TRIES:
+                    raise
 
     async def get_message(self, message_id: str) -> dict:
         """Получить конкретное сообщение ЛК по ID (клиент уже авторизован)."""

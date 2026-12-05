@@ -868,3 +868,99 @@ def test_download_lk_file_raises_session_expired_on_err_msg_in_cp1251(monkeypatc
 def test_download_lk_file_raises_lk_unavailable_on_http_error(monkeypatch):
     with pytest.raises(lk_client.LKUnavailable, match="502"):
         _download(monkeypatch, _FakeFileResponse(502, b"Bad Gateway"))
+
+
+# --- download_lk_file: файл кусками мимо заморозки ТСПУ -------------------------
+
+_TSPU_LIMIT = 16 * 1024  # 06.12: ответ ЛК через прокси встаёт примерно на 16 КБ
+
+
+class _FileResponse:
+    """Ответ ЛК с файлом через прокси: тело длиннее 16 КБ (или None) зависает, как под ТСПУ."""
+
+    def __init__(self, status, body, content_range=None):
+        self.status = status
+        self._body = body
+        self.headers = {"Content-Range": content_range} if content_range else {}
+        self.content_length = None if body is None else len(body)
+        self.content = self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def iter_chunked(self, size):
+        body = self._body or b""
+        for start in range(0, min(len(body), _TSPU_LIMIT), size):
+            yield body[start:min(start + size, _TSPU_LIMIT)]
+        if self._body is None or len(self._body) > _TSPU_LIMIT:
+            raise asyncio.TimeoutError
+
+    async def read(self):
+        return b"".join([chunk async for chunk in self.iter_chunked(64 * 1024)])
+
+
+def _lk_file_session(data, *, stall_once=(), honour_range=True):
+    """
+    ЛК с файлом data: с Range отдаёт кусок (206), без — весь файл (200).
+    Кусок, начало которого в stall_once, один раз зависает. Возвращает класс
+    сессии и журнал заголовков Range всех запросов.
+    """
+    asked, stalls = [], set(stall_once)
+
+    class _Session(_FakeLoginSession):
+        def get(self, url, headers=None, **kwargs):
+            rng = (headers or {}).get("Range")
+            asked.append(rng)
+            if not (rng and honour_range):
+                return _FileResponse(200, data)
+            start, end = (int(x) for x in rng.removeprefix("bytes=").split("-"))
+            if start in stalls:  # заголовки пришли, тело встало
+                stalls.discard(start)
+                return _FileResponse(206, None, f"bytes {start}-{end}/{len(data)}")
+            body = data[start:end + 1]
+            return _FileResponse(206, body, f"bytes {start}-{start + len(body) - 1}/{len(data)}")
+
+    return _Session, asked
+
+
+def _download_pieces(monkeypatch, session_cls):
+    _patch_session(monkeypatch, session_cls)
+
+    async def scenario():
+        api = lk_client.DebuggableBonchAPI()  # CookieJar нужен работающий цикл
+        return await api.download_lk_file("https://lk.sut.ru/cabinet/ini/subconto/sendto/101/1/f.pdf")
+
+    return asyncio.run(scenario())
+
+
+_FILE = bytes(range(256)) * 300  # 76 800 байт — несколько кусков
+
+
+def test_download_lk_file_comes_in_pieces_each_below_the_16_kb_freeze(monkeypatch):
+    session, asked = _lk_file_session(_FILE)
+    assert _download_pieces(monkeypatch, session) == _FILE
+    sizes = [int(b) - int(a) + 1 for a, b in (r.removeprefix("bytes=").split("-") for r in asked)]
+    assert len(asked) > 1 and max(sizes) < _TSPU_LIMIT
+
+
+def test_download_lk_file_asks_again_for_a_piece_that_froze(monkeypatch):
+    piece = getattr(lk_client, "LK_FILE_PIECE_BYTES", 12 * 1024)
+    session, asked = _lk_file_session(_FILE, stall_once={piece})
+    assert _download_pieces(monkeypatch, session) == _FILE
+    assert asked.count(f"bytes={piece}-{2 * piece - 1}") == 2
+
+
+def test_download_lk_file_refuses_an_oversized_file_after_one_request(monkeypatch):
+    monkeypatch.setattr(lk_client, "LK_FILE_MAX_BYTES", len(_FILE) - 1)
+    session, asked = _lk_file_session(_FILE)
+    with pytest.raises(lk_client.FileTooLarge):
+        _download_pieces(monkeypatch, session)
+    assert len(asked) == 1
+
+
+def test_download_lk_file_takes_a_small_file_whole_when_lk_ignores_range(monkeypatch):
+    session, _ = _lk_file_session(_FILE[:5000], honour_range=False)
+    assert _download_pieces(monkeypatch, session) == _FILE[:5000]
