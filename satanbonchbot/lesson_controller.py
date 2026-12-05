@@ -392,8 +392,9 @@ class LessonController:
         сессия -> переавторизация, прочие сбои -> debug-артефакты).
         """
         while self.is_running:
+            api = self.api  # клиент этой проверки: /login или fresh_call могут сменить его на ходу
             try:
-                if self.api is None:
+                if api is None:
                     # Вход на старте бота не удался — клиента нет. Это та же
                     # мёртвая сессия: ветка ниже входит через relogin с паузами.
                     raise lk_client.SessionExpired("Session expired - клиента ЛК ещё нет")
@@ -407,13 +408,15 @@ class LessonController:
                     # relogin логирует итог и держит паузу (6 ч или 5 минут). Не вышло — цикл НЕ
                     # останавливаем: раньше одна неудача (ЛК или прокси не ответил в
                     # момент входа) гасила автоотметку до ручного /login, и она молча
-                    # стояла днями.
-                    try:
-                        await self.reauthenticate()
-                    except Exception as reauth_error:
-                        if not isinstance(reauth_error, ValueError):
-                            logging.error("Повторный вход в ЛК для user_id=%s упал", self.user_id, exc_info=True)
-                        await self._warn_relogin_failed()
+                    # стояла днями. Клиент сменили, пока шла проверка (/login,
+                    # fresh_call), — заглушка от старого, новый живой: не входим.
+                    if self.api is api:
+                        try:
+                            await self.reauthenticate()
+                        except Exception as reauth_error:
+                            if not isinstance(reauth_error, ValueError):
+                                logging.error("Повторный вход в ЛК для user_id=%s упал", self.user_id, exc_info=True)
+                            await self._warn_relogin_failed()
                 else:
                     if "LK group not defined" in str(e):
                         logging.error("В ЛК не назначена группа для пользователя %s — автоклик невозможен.", self.user_id)

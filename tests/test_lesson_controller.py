@@ -571,6 +571,35 @@ def test_failed_relogin_keeps_loop_alive_warns_once_logs_in_once(monkeypatch, te
     assert "/login" in bot.sent[0][1]
 
 
+def test_session_expired_on_replaced_client_does_not_relogin(monkeypatch, temp_db, reset_registries):
+    """/login отдал циклу новый клиент, пока шла проверка на старом: заглушка
+    входа от старого — не повод входить снова (лишний вход в ЛК или, в паузе,
+    ложное «войти не получилось»). Следующий тик кликает новым."""
+    _notify(monkeypatch, enabled=False)
+    fresh = _FakeApi(click_result=1, current_details=_lesson_details())
+    bot = _FakeBot()
+    c = _controller(bot=bot)
+
+    class _ReplacedMidCheck(_FakeApi):
+        async def get_current_lesson_details(self, now_dt, target_pair_index):
+            c.api = fresh  # /login: perform_login -> controller.api = новый клиент
+            raise lk_client.SessionExpired("Session expired - ERR_MSG from LK.")
+
+    c.api = _ReplacedMidCheck()
+    relogins = []
+
+    async def _relogin(user_id):
+        relogins.append(user_id)
+
+    monkeypatch.setattr(lesson_controller, "relogin", _relogin)
+
+    _run_loop(monkeypatch, c, ticks=2)
+
+    assert relogins == []
+    assert fresh.click_calls == 1
+    assert [text for _, text in bot.sent] == ["✅ Автоотметка: отметка выполнена."]
+
+
 # --- вход на старте бота не удался: цикл автоотметки всё равно идёт ---------
 
 _FailingLoginApi = type("_FailingLoginApi", (_FakeApi,), {"login_result": False})
