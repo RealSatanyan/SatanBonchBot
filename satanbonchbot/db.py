@@ -35,7 +35,8 @@ with closing(sqlite3.connect('users.db')) as _ddl_db:
             group_name TEXT,
             last_seen_message_id TEXT,
             notify_schedule_enabled INTEGER NOT NULL DEFAULT 1,
-            notify_messages_enabled INTEGER NOT NULL DEFAULT 1
+            notify_messages_enabled INTEGER NOT NULL DEFAULT 1,
+            last_seen_group_file_id INTEGER
         )
     ''')
     # Миграция уже существующих БД: добавляем недостающие колонки настроек
@@ -61,6 +62,10 @@ with closing(sqlite3.connect('users.db')) as _ddl_db:
         _ddl_db.execute('ALTER TABLE users ADD COLUMN notify_schedule_enabled INTEGER NOT NULL DEFAULT 1')
     if 'notify_messages_enabled' not in _user_columns:
         _ddl_db.execute('ALTER TABLE users ADD COLUMN notify_messages_enabled INTEGER NOT NULL DEFAULT 1')
+    # last_seen_group_file_id — id последней виденной записи «Файлов группы» ЛК;
+    # по нему фоновый опрос отличает новые записи (id в ЛК только растут).
+    if 'last_seen_group_file_id' not in _user_columns:
+        _ddl_db.execute('ALTER TABLE users ADD COLUMN last_seen_group_file_id INTEGER')
     _ddl_db.commit()
 
 
@@ -203,4 +208,22 @@ def set_last_seen_message_id(user_id: int, message_id: str) -> None:
         cursor.execute(
             'UPDATE users SET last_seen_message_id = ? WHERE user_id = ?',
             (message_id, user_id),
+        )
+
+
+# --- Последняя виденная запись «Файлов группы» ЛК -----------------------------
+
+def get_last_seen_group_file_id(user_id: int):
+    """id последней виденной записи «Файлов группы» или None, если опроса ещё не было."""
+    cursor.execute('SELECT last_seen_group_file_id FROM users WHERE user_id = ?', (user_id,))
+    row = cursor.fetchone()
+    return row[0] if row else None
+
+
+def set_last_seen_group_file_id(user_id: int, file_id: int) -> None:
+    """Запоминает id последней виденной записи «Файлов группы»."""
+    with conn:
+        cursor.execute(
+            'UPDATE users SET last_seen_group_file_id = ? WHERE user_id = ?',
+            (file_id, user_id),
         )

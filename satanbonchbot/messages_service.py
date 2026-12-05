@@ -11,6 +11,10 @@
 `MESSAGES_CACHE_TTL_SEC` показывает уже загруженное, не перезапрашивая
 первую страницу из ЛК.
 
+Файлы ЛК в Telegram: фоновый опрос присылает новые записи «Файлов группы»
+(`check_new_group_files_for_user`) и вложения новых писем — документами с
+подписью-контрактом (`group_file_caption`, `message_file_caption`).
+
 Внутреннее изменяемое состояние сервиса (`message_states`,
 `pending_lk_messages`) читается и пишется хэндлерами в main.py. Внешний
 доступ — строго через `import messages_service; messages_service.message_states`
@@ -24,20 +28,28 @@ import asyncio
 import html
 import logging
 import time as time_module
+from datetime import date, datetime, timedelta
 
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.exceptions import TelegramRetryAfter
+from aiogram.types import BufferedInputFile, InlineKeyboardMarkup, InlineKeyboardButton
 
 from satanbonchbot.botcore import  bot
 from satanbonchbot.config import  LK_MESSAGE_POLL_MIN
 from satanbonchbot import db
 from satanbonchbot import lk_client
 from satanbonchbot import lk_messages
+from satanbonchbot import parsers
+from satanbonchbot.formatting import  _moscow_today
 
 __all__ = [
     'MESSAGES_CACHE_TTL_SEC',
     'show_message_list',
     'format_message_count',
     'check_new_messages_for_user',
+    'check_new_group_files_for_user',
+    'load_group_files_page',
+    'group_file_caption',
+    'message_file_caption',
     'message_poll_loop',
     '_messages_cache_fresh',
     '_build_message_state',
@@ -225,15 +237,167 @@ async def check_new_messages_for_user(user_id: int) -> int:
 
     db.set_last_seen_message_id(user_id, newest_id)
     await _notify_new_messages(user_id, new_messages)
+    await _send_new_message_files(user_id, new_messages)
     return len(new_messages)
+
+
+# --- Файлы ЛК в Telegram: «Файлы группы» и вложения писем -------------------
+# Подпись документа — контракт: шлюз владельца раскладывает документы от бота
+# по подписи. Первая строка — ровно «метка, пробел, тема».
+
+# Пауза после каждой отправки: в один чат Telegram пропускает ~1 сообщение в секунду.
+SEND_PAUSE_SEC = 1
+# Новых записей «Файлов группы» за опрос; остальные — строкой «…и ещё N в ЛК».
+GROUP_FILES_PER_POLL = 10
+GROUP_FILE_TEXT_MAX = 600
+# Вложения новых писем — только за последние 3 дня и не больше 10 файлов за
+# опрос: у тех, чья сессия неделями была мертва, «новыми» разом становятся
+# давно пришедшие письма.
+MESSAGE_FILES_MAX_AGE_DAYS = 3
+MESSAGE_FILES_PER_POLL = 10
+
+
+def group_file_caption(item: dict) -> str:
+    """Подпись документа из «Файлов группы»: «📁 Тема» / «👤 Отправитель · ДД.ММ.ГГГГ»."""
+    return f"📁 {item['subject']}\n👤 {item['sender']} · {item['date'][:10]}"
+
+
+def message_file_caption(msg: dict) -> str:
+    """Подпись вложения письма ЛК: «✉️ Тема» / «👤 Отправитель · ДД.ММ.ГГГГ»."""
+    sender = msg.get('sender') or 'Неизвестно'
+    # Хвост в скобках отрезаем, как в списке входящих и в сводке.
+    if '(' in sender:
+        sender = sender.split('(')[0].strip()
+    return f"✉️ {msg.get('title') or 'Без названия'}\n👤 {sender} · {(msg.get('date') or '')[:10]}"
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _message_date(msg: dict) -> date:
+    """Дата письма из «ДД.ММ.ГГГГ ЧЧ:ММ» (parsers.parse_message_rows); не разобрать — date.min."""
+    try:
+        return datetime.strptime((msg.get('date') or '')[:10], '%d.%m.%Y').date()
+    except ValueError:
+        return date.min
+
+
+async def _send(method, *args, **kwargs) -> None:
+    """
+    Вызов Bot API, после него пауза SEND_PAUSE_SEC. На TelegramRetryAfter —
+    ждём retry_after и повторяем один раз. Прочие сбои — в лог: одна
+    неотправленная вещь не останавливает остальные.
+    """
+    try:
+        try:
+            await method(*args, **kwargs)
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after)
+            await method(*args, **kwargs)
+    except Exception as e:
+        logging.warning("Не удалось отправить в Telegram: %s", e)
+    await asyncio.sleep(SEND_PAUSE_SEC)
+
+
+async def _send_lk_files(user_id: int, files: list, caption: str, where: str, silent: bool = False) -> None:
+    """
+    Скачивает файлы ЛК и шлёт их документами с подписью caption. Не скачался
+    или больше 50 МБ — вместо документа строка «📎 имя — не скачался, он в ЛК
+    → «where»», остальные файлы идут дальше.
+    """
+    for file in files:
+        try:
+            data = await lk_messages.fresh_call(user_id, lambda api: api.download_lk_file(file['url']))
+        except Exception as e:
+            logging.warning("Файл ЛК %r для %s не скачался: %s", file['name'], user_id, e)
+            data = None
+        if not data:
+            await _send(bot.send_message, user_id, f"📎 {file['name']} — не скачался, он в ЛК → «{where}»",
+                        disable_notification=silent)
+            continue
+        await _send(bot.send_document, user_id, BufferedInputFile(data, filename=file['name']),
+                    caption=caption, disable_notification=silent)
+
+
+async def _send_new_message_files(user_id: int, new_messages: list) -> None:
+    """Вложения новых писем (после сводки) — документами с подписью «✉️ Тема»."""
+    since = _moscow_today() - timedelta(days=MESSAGE_FILES_MAX_AGE_DAYS)
+    queue = [
+        (msg, file)
+        for msg in reversed(new_messages)  # на странице новые сверху — шлём старые первыми
+        if _message_date(msg) >= since
+        for file in msg.get('files') or []
+    ]
+    for msg, file in queue[:MESSAGE_FILES_PER_POLL]:
+        await _send_lk_files(user_id, [file], message_file_caption(msg), "Сообщения")
+    if len(queue) > MESSAGE_FILES_PER_POLL:
+        await _send(bot.send_message, user_id, f"…и ещё {len(queue) - MESSAGE_FILES_PER_POLL} в ЛК")
+
+
+async def _send_group_file_item(user_id: int, item: dict, silent: bool = False) -> None:
+    """Запись «Файлов группы»: шапка и текст сообщением, затем её файлы документами."""
+    lines = ["📁 Новое в «Файлах группы»", f"📚 {item['subject']}", f"👤 {item['sender']} · {item['date']}"]
+    if item['text']:
+        lines.append(_clip(item['text'], GROUP_FILE_TEXT_MAX))
+    await _send(bot.send_message, user_id, "\n".join(lines), disable_notification=silent)
+    await _send_lk_files(user_id, item['files'], group_file_caption(item), "Файлы группы", silent)
+
+
+async def load_group_files_page(user_id: int, page: int = 1):
+    """(записи, всего страниц) страницы «Файлов группы»; None — клиента ЛК нет."""
+    # fresh_call: мёртвая сессия — один повторный вход и повтор.
+    page_html = await lk_messages.fresh_call(user_id, lambda api: api.get_group_files_page(page))
+    if page_html is None:
+        return None
+    return parsers.parse_group_files(page_html), parsers.parse_total_group_files_pages(page_html)
+
+
+async def check_new_group_files_for_user(user_id: int) -> int:
+    """
+    Опрашивает 1-ю страницу «Файлов группы» ЛК и присылает новые записи:
+    сообщением и файлами-документами. Возвращает число присланных записей.
+
+    Первый опрос только запоминает max id (точка отсчёта) — без отправки.
+    Дальше — записи с id больше запомненного (id в ЛК только растут), старые
+    первыми, не больше GROUP_FILES_PER_POLL; про остальные — строка «…и ещё
+    N в ЛК». Под тем же тумблером, что и уведомления о сообщениях (B.1).
+    """
+    if not db.get_notify_messages_enabled(user_id):
+        return 0
+
+    loaded = await load_group_files_page(user_id, 1)
+    items = loaded[0] if loaded else []
+    if not items:
+        return 0
+
+    newest_id = max(item['id'] for item in items)
+    last_seen = db.get_last_seen_group_file_id(user_id)
+    if last_seen is None:
+        db.set_last_seen_group_file_id(user_id, newest_id)
+        return 0
+
+    new_items = sorted((item for item in items if item['id'] > last_seen), key=lambda item: item['id'])
+    if not new_items:
+        return 0
+    for item in new_items[:GROUP_FILES_PER_POLL]:
+        await _send_group_file_item(user_id, item)
+    if len(new_items) > GROUP_FILES_PER_POLL:
+        await _send(bot.send_message, user_id, f"…и ещё {len(new_items) - GROUP_FILES_PER_POLL} в ЛК")
+    # Запоминаем после отправки: прерванная рассылка (перезапуск бота)
+    # повторится целиком, а не потеряет файлы.
+    db.set_last_seen_group_file_id(user_id, newest_id)
+    return min(len(new_items), GROUP_FILES_PER_POLL)
 
 
 async def message_poll_loop() -> None:
     """
-    Фоновый цикл уведомлений о новых сообщениях ЛК (задача C.2).
+    Фоновый цикл уведомлений о новых сообщениях ЛК (задача C.2) и новых
+    записях «Файлов группы».
 
-    Каждые LK_MESSAGE_POLL_MIN минут опрашивает входящие каждого
-    авторизованного пользователя. Запросы стагерятся, чтобы не нагружать ЛК.
+    Каждые LK_MESSAGE_POLL_MIN минут опрашивает входящие и «Файлы группы»
+    каждого авторизованного пользователя. Запросы стагерятся, чтобы не
+    нагружать ЛК.
     """
     interval = LK_MESSAGE_POLL_MIN * 60
     logging.info("📨 Фоновый опрос сообщений ЛК запущен (раз в %s мин)", LK_MESSAGE_POLL_MIN)
@@ -246,4 +410,11 @@ async def message_poll_loop() -> None:
                     logging.info("Уведомил пользователя %s о %s новых сообщениях ЛК", user_id, notified)
             except Exception:
                 logging.warning("Ошибка опроса сообщений ЛК для %s", user_id, exc_info=True)
+            # Отдельный try: сбой одного опроса не отменяет другой.
+            try:
+                sent = await check_new_group_files_for_user(user_id)
+                if sent:
+                    logging.info("Прислал пользователю %s %s новых записей «Файлов группы»", user_id, sent)
+            except Exception:
+                logging.warning("Ошибка опроса «Файлов группы» ЛК для %s", user_id, exc_info=True)
             await asyncio.sleep(2)

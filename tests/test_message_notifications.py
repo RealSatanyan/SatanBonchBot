@@ -1,9 +1,12 @@
-"""Тесты уведомлений о новых сообщениях ЛК (задача C.2).
+"""Тесты уведомлений о новых сообщениях ЛК (задача C.2) и их вложений.
 
 Сеть замокана: lk_messages.get_message_api подменяется фейком, не ходящим в ЛК.
-Отправка в Telegram замокана фейковым messages_service.bot.
+Отправка в Telegram замокана фейковым messages_service.bot, паузы между
+отправками — записываются, а не ждутся.
 """
 import asyncio
+from datetime import date
+from types import SimpleNamespace
 
 from satanbonchbot import lk_messages
 from satanbonchbot import messages_service
@@ -17,28 +20,51 @@ class _FakeBot:
     async def send_message(self, chat_id, text, **kwargs):
         self.sent.append({'chat_id': chat_id, 'text': text})
 
+    async def send_document(self, chat_id, document, **kwargs):
+        self.sent.append({'chat_id': chat_id, 'filename': document.filename, **kwargs})
+
 
 class _FakeApi:
-    def __init__(self, messages):
+    def __init__(self, messages, broken_urls=()):
         self._messages = messages
+        self._broken_urls = set(broken_urls)
 
     async def get_messages_page(self, page=1):
         return {'messages': self._messages, 'total_pages': 1}
+
+    async def download_lk_file(self, url):
+        if url in self._broken_urls:
+            raise ConnectionError("сеть недоступна")
+        return b"file-bytes"
 
 
 def _msg(msg_id, sender="Деканат", title="Тема"):
     return {'id': msg_id, 'sender': sender, 'title': title}
 
 
-def _patch(monkeypatch, messages):
-    """Замокать get_message_api и bot; вернуть фейковый bot для проверок."""
+def _msg_with_files(msg_id, when, files, sender="Деканат (каф. ИБ)", title="Тема"):
+    """Письмо от даты when («ДД.ММ.ГГГГ ЧЧ:ММ», как отдаёт парсер) с файлами files."""
+    return {
+        'id': msg_id, 'sender': sender, 'title': title, 'date': when,
+        'files': [{'name': name, 'url': f"https://lk.sut.ru/cabinet/ini/subconto/sendto/101/{msg_id}/{n}"}
+                  for n, name in enumerate(files)],
+    }
+
+
+def _patch(monkeypatch, messages, broken_urls=()):
+    """Замокать get_message_api, bot и паузы; вернуть фейковый bot для проверок."""
     fake_bot = _FakeBot()
     monkeypatch.setattr(messages_service, "bot", fake_bot)
 
     async def fake_get_message_api(user_id):
-        return _FakeApi(messages) if messages is not None else None
+        return _FakeApi(messages, broken_urls) if messages is not None else None
+
+    async def no_sleep(seconds):
+        pass
 
     monkeypatch.setattr(lk_messages, "get_message_api", fake_get_message_api)
+    monkeypatch.setattr(messages_service, "asyncio", SimpleNamespace(sleep=no_sleep))
+    monkeypatch.setattr(messages_service, "_moscow_today", lambda: date(2026, 12, 5))
     return fake_bot
 
 
@@ -176,3 +202,73 @@ def test_messages_notifications_off_skips_poll_entirely(monkeypatch, temp_db):
 
     assert notified == 0
     assert fake_bot.sent == []
+
+
+# --- вложения новых писем --------------------------------------------------------
+
+def test_new_message_files_sent_after_summary_only_for_last_three_days(monkeypatch, temp_db):
+    """У вернувшихся после недель мёртвой сессии «новым» разом становится весь
+    ящик — файлы шлём только из писем за последние 3 дня, старые первыми."""
+    from satanbonchbot import db
+    _add_user(temp_db, 1)
+    db.set_last_seen_message_id(1, "m1")
+    fake_bot = _patch(monkeypatch, [
+        _msg_with_files("m4", "05.12.2026 10:00", ["Пересдача.pdf"], title="Пересдача"),
+        _msg_with_files("m3", "02.12.2026 09:00", ["Граница.pdf", "Приложение.docx"]),
+        _msg_with_files("m2", "01.12.2026 23:59", ["Старый.pdf"]),
+        _msg("m1"),
+    ])
+
+    notified = asyncio.run(check_new_messages_for_user(1))
+
+    assert notified == 3
+    assert "Новых сообщений в ЛК: 3" in fake_bot.sent[0]['text']  # сводка — первой
+    docs = fake_bot.sent[1:]
+    assert [d['filename'] for d in docs] == ["Граница.pdf", "Приложение.docx", "Пересдача.pdf"]
+    assert docs[2]['caption'] == "✉️ Пересдача\n👤 Деканат · 05.12.2026"
+    assert docs[0]['caption'] == "✉️ Тема\n👤 Деканат · 02.12.2026"
+
+
+def test_new_message_files_capped_at_ten_per_poll(monkeypatch, temp_db):
+    from satanbonchbot import db
+    _add_user(temp_db, 1)
+    db.set_last_seen_message_id(1, "m1")
+    fake_bot = _patch(monkeypatch, [
+        _msg_with_files("m2", "05.12.2026 10:00", [f"Файл{n}.pdf" for n in range(12)]),
+        _msg("m1"),
+    ])
+
+    asyncio.run(check_new_messages_for_user(1))
+
+    docs = [s for s in fake_bot.sent if 'filename' in s]
+    assert [d['filename'] for d in docs] == [f"Файл{n}.pdf" for n in range(10)]
+    assert fake_bot.sent[-1]['text'] == "…и ещё 2 в ЛК"
+
+
+def test_new_message_file_download_failure_points_to_messages(monkeypatch, temp_db):
+    from satanbonchbot import db
+    _add_user(temp_db, 1)
+    db.set_last_seen_message_id(1, "m1")
+    broken = "https://lk.sut.ru/cabinet/ini/subconto/sendto/101/m2/0"
+    fake_bot = _patch(monkeypatch, [
+        _msg_with_files("m2", "05.12.2026 10:00", ["Битый.pdf", "Целый.pdf"]),
+        _msg("m1"),
+    ], broken_urls=[broken])
+
+    asyncio.run(check_new_messages_for_user(1))
+
+    assert [s.get('filename') or s['text'] for s in fake_bot.sent[1:]] == [
+        "📎 Битый.pdf — не скачался, он в ЛК → «Сообщения»",
+        "Целый.pdf",
+    ]
+
+
+def test_first_poll_sends_no_message_files(monkeypatch, temp_db):
+    from satanbonchbot import db
+    _add_user(temp_db, 1)
+    fake_bot = _patch(monkeypatch, [_msg_with_files("m2", "05.12.2026 10:00", ["Свежий.pdf"])])
+
+    asyncio.run(check_new_messages_for_user(1))
+
+    assert fake_bot.sent == []
+    assert db.get_last_seen_message_id(1) == "m2"

@@ -32,7 +32,8 @@ USERS_SCHEMA = """
         group_name TEXT,
         last_seen_message_id TEXT,
         notify_schedule_enabled INTEGER NOT NULL DEFAULT 1,
-        notify_messages_enabled INTEGER NOT NULL DEFAULT 1
+        notify_messages_enabled INTEGER NOT NULL DEFAULT 1,
+        last_seen_group_file_id INTEGER
     )
 """
 

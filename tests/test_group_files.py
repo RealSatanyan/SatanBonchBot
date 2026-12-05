@@ -1,0 +1,295 @@
+"""Тесты опроса «Файлов группы» ЛК: новые записи и их файлы приходят сами.
+
+Сеть замокана: lk_messages.get_message_api отдаёт фейковый клиент ЛК. Его
+страницы — HTML по настоящей вёрстке (разбирает настоящий парсер), а
+скачивание отдаёт заданные байты или бросает заданное исключение. Telegram —
+фейковый messages_service.bot; паузы (asyncio.sleep) записываются, а не ждутся.
+"""
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+from aiogram.exceptions import TelegramRetryAfter
+from aiogram.methods import SendDocument
+
+from satanbonchbot import db
+from satanbonchbot import lk_client
+from satanbonchbot import lk_messages
+from satanbonchbot import messages_service
+from satanbonchbot.messages_service import check_new_group_files_for_user
+
+SENDER = "Петров Пётр Петрович"
+
+
+def _url(item_id, n=0):
+    return f"https://lk.sut.ru/cabinet/ini/subconto/sendto/101/{item_id}/f{n}"
+
+
+def _row(item_id, subject="Физика", files=("Задание.pdf",), text="Решить к пятнице"):
+    """Строка записи «Файлов группы» по вёрстке ЛК (8 <td>) + строка формы ответа."""
+    links = "<br>".join(
+        f'<a href="{_url(item_id, n)}" target="_blank">{name}</a>' for n, name in enumerate(files))
+    return (
+        f'<tr id="tr_{item_id}" onclick="tr_click({item_id});"><td>1</td><td>{SENDER}</td>'
+        f'<td>23-11-2026 <small>17:09:33</small></td><td>{subject}</td><td>{text}</td>'
+        f'<td>{links}</td><td></td><td>Ответить</td></tr>'
+        f'<tr><td></td><td><div id="otvet_{item_id}"><textarea></textarea></div></td></tr>'
+    )
+
+
+def _page(rows, total_pages=1):
+    pager = "".join(
+        f"<a onclick=\"openpage('files_group_pr.php?page={n}')\"> {n} </a>" for n in range(2, total_pages + 1))
+    return f"<html><body>{pager}<table>{''.join(rows)}</table></body></html>"
+
+
+class _FakeBot:
+    """Фейк aiogram Bot: сообщения и документы — в один список, по порядку отправки."""
+
+    def __init__(self):
+        self.sent = []
+
+    async def send_message(self, chat_id, text, **kwargs):
+        self.sent.append({"chat_id": chat_id, "text": text, **kwargs})
+
+    async def send_document(self, chat_id, document, **kwargs):
+        self.sent.append({"chat_id": chat_id, "filename": document.filename, "data": document.data, **kwargs})
+
+
+class _FakeApi:
+    """Фейк клиента ЛК: pages — {номер: HTML}, downloads — {url: байты | исключение}."""
+
+    def __init__(self, pages, downloads=None):
+        self.pages = pages
+        self.downloads = downloads or {}
+        self.requested_pages = []
+        self.downloaded = []
+
+    async def get_group_files_page(self, page=1):
+        self.requested_pages.append(page)
+        return self.pages[page]
+
+    async def download_lk_file(self, url):
+        self.downloaded.append(url)
+        result = self.downloads.get(url, b"file-bytes")
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+@pytest.fixture
+def lk(monkeypatch, temp_db):
+    """Пользователь 1 в БД, фейковые bot и клиент ЛК (env.api), записанные паузы."""
+    temp_db.execute("INSERT INTO users (user_id, email, password) VALUES (1, 'e', 'p')")
+    temp_db.commit()
+    env = SimpleNamespace(bot=_FakeBot(), api=None, sleeps=[])
+
+    async def fake_get_message_api(user_id):
+        return env.api
+
+    async def fake_sleep(seconds):
+        env.sleeps.append(seconds)
+
+    monkeypatch.setattr(messages_service, "bot", env.bot)
+    monkeypatch.setattr(lk_messages, "get_message_api", fake_get_message_api)
+    monkeypatch.setattr(messages_service, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    return env
+
+
+def _texts(sent):
+    return [s["text"] for s in sent if "text" in s]
+
+
+# --- первый опрос: только точка отсчёта ----------------------------------------
+
+def test_first_run_only_remembers_max_id_and_sends_nothing(lk):
+    lk.api = _FakeApi({1: _page([_row(30), _row(20), _row(10)])})
+
+    assert asyncio.run(check_new_group_files_for_user(1)) == 0
+
+    assert lk.bot.sent == []
+    assert lk.api.downloaded == []
+    assert db.get_last_seen_group_file_id(1) == 30
+
+
+# --- новые записи --------------------------------------------------------------
+
+def test_new_items_sent_once_oldest_first_with_exact_texts_and_captions(lk):
+    db.set_last_seen_group_file_id(1, 10)
+    lk.api = _FakeApi({1: _page([
+        _row(30, subject="Физика", files=("Задачи.pdf", "Ответы.pdf")),
+        _row(20, subject="Защита информации", files=("Лаба.docx",), text="-"),
+        _row(10),
+    ])}, downloads={_url(30, 1): b"answers"})
+
+    assert asyncio.run(check_new_group_files_for_user(1)) == 2
+
+    assert lk.bot.sent == [
+        {"chat_id": 1, "disable_notification": False,
+         "text": f"📁 Новое в «Файлах группы»\n📚 Защита информации\n👤 {SENDER} · 23.11.2026 17:09"},
+        {"chat_id": 1, "disable_notification": False, "filename": "Лаба.docx", "data": b"file-bytes",
+         "caption": f"📁 Защита информации\n👤 {SENDER} · 23.11.2026"},
+        {"chat_id": 1, "disable_notification": False,
+         "text": f"📁 Новое в «Файлах группы»\n📚 Физика\n👤 {SENDER} · 23.11.2026 17:09\nРешить к пятнице"},
+        {"chat_id": 1, "disable_notification": False, "filename": "Задачи.pdf", "data": b"file-bytes",
+         "caption": f"📁 Физика\n👤 {SENDER} · 23.11.2026"},
+        {"chat_id": 1, "disable_notification": False, "filename": "Ответы.pdf", "data": b"answers",
+         "caption": f"📁 Физика\n👤 {SENDER} · 23.11.2026"},
+    ]
+    assert db.get_last_seen_group_file_id(1) == 30
+
+    # Следующий опрос той же страницы — ничего нового.
+    lk.bot.sent.clear()
+    assert asyncio.run(check_new_group_files_for_user(1)) == 0
+    assert lk.bot.sent == []
+
+
+def test_pause_about_one_second_after_each_send(lk):
+    """В один чат Telegram пропускает ~1 сообщение в секунду — между документами пауза."""
+    db.set_last_seen_group_file_id(1, 10)
+    lk.api = _FakeApi({1: _page([_row(20, files=("a.pdf", "b.pdf", "c.pdf"))])})
+
+    asyncio.run(check_new_group_files_for_user(1))
+
+    assert messages_service.SEND_PAUSE_SEC == 1
+    assert len(lk.bot.sent) == 4
+    assert lk.sleeps == [1, 1, 1, 1]
+
+
+def test_long_text_clipped_to_600_chars(lk):
+    db.set_last_seen_group_file_id(1, 10)
+    lk.api = _FakeApi({1: _page([_row(20, text="а" * 700)])})
+
+    asyncio.run(check_new_group_files_for_user(1))
+
+    body = lk.bot.sent[0]["text"].split("\n")[3]
+    assert len(body) == 600
+    assert body.endswith("…")
+
+
+def test_at_most_ten_items_per_poll_then_more_in_lk_line(lk):
+    db.set_last_seen_group_file_id(1, 100)
+    lk.api = _FakeApi({1: _page([_row(i, subject=f"Тема {i}") for i in range(113, 100, -1)])})
+
+    assert asyncio.run(check_new_group_files_for_user(1)) == 10
+
+    headers = [t for t in _texts(lk.bot.sent) if t.startswith("📁 Новое")]
+    assert [h.split("\n")[1] for h in headers] == [f"📚 Тема {i}" for i in range(101, 111)]
+    assert _texts(lk.bot.sent)[-1] == "…и ещё 3 в ЛК"
+    # Остальные три — «в ЛК»: следующий опрос их не пришлёт.
+    assert db.get_last_seen_group_file_id(1) == 113
+
+
+# --- сбои ----------------------------------------------------------------------
+
+def test_failed_or_too_large_download_sends_fallback_line_and_goes_on(lk):
+    db.set_last_seen_group_file_id(1, 10)
+    lk.api = _FakeApi({1: _page([_row(20, files=("Видео.zip", "Методичка.pdf", "Битый.pdf"))])}, downloads={
+        _url(20, 0): lk_client.FileTooLarge("60 МБ"),
+        _url(20, 2): lk_client.LKUnavailable("ЛК ответил 502"),
+    })
+
+    asyncio.run(check_new_group_files_for_user(1))
+
+    assert [s.get("filename") or s["text"] for s in lk.bot.sent[1:]] == [
+        "📎 Видео.zip — не скачался, он в ЛК → «Файлы группы»",
+        "Методичка.pdf",
+        "📎 Битый.pdf — не скачался, он в ЛК → «Файлы группы»",
+    ]
+    assert db.get_last_seen_group_file_id(1) == 20
+
+
+def test_telegram_retry_after_waits_and_retries_once(lk, monkeypatch):
+    class _FloodOnceBot(_FakeBot):
+        flooded = False
+
+        async def send_document(self, chat_id, document, **kwargs):
+            if not self.flooded:
+                self.flooded = True
+                raise TelegramRetryAfter(SendDocument(chat_id=chat_id, document="x"), "Flood", retry_after=7)
+            await super().send_document(chat_id, document, **kwargs)
+
+    bot = _FloodOnceBot()
+    monkeypatch.setattr(messages_service, "bot", bot)
+    db.set_last_seen_group_file_id(1, 10)
+    lk.api = _FakeApi({1: _page([_row(20, files=("a.pdf",))])})
+
+    asyncio.run(check_new_group_files_for_user(1))
+
+    assert [s.get("filename") for s in bot.sent] == [None, "a.pdf"]
+    assert 7 in lk.sleeps
+
+
+def test_second_retry_after_gives_up_on_that_document_only(lk, monkeypatch):
+    calls = []
+
+    class _AlwaysFloodBot(_FakeBot):
+        async def send_document(self, chat_id, document, **kwargs):
+            calls.append(document.filename)
+            if document.filename == "a.pdf":
+                raise TelegramRetryAfter(SendDocument(chat_id=chat_id, document="x"), "Flood", retry_after=3)
+            await super().send_document(chat_id, document, **kwargs)
+
+    bot = _AlwaysFloodBot()
+    monkeypatch.setattr(messages_service, "bot", bot)
+    db.set_last_seen_group_file_id(1, 10)
+    lk.api = _FakeApi({1: _page([_row(20, files=("a.pdf", "b.pdf"))])})
+
+    asyncio.run(check_new_group_files_for_user(1))
+
+    assert calls == ["a.pdf", "a.pdf", "b.pdf"]  # один повтор, дальше — следующий файл
+    assert [s.get("filename") for s in bot.sent] == [None, "b.pdf"]
+
+
+# --- тумблер и отсутствие клиента ------------------------------------------------
+
+def test_messages_notifications_off_skips_lk_entirely(lk):
+    db.set_notify_messages_enabled(1, False)
+    lk.api = _FakeApi({1: _page([_row(30)])})
+
+    assert asyncio.run(check_new_group_files_for_user(1)) == 0
+
+    assert lk.api.requested_pages == []
+    assert db.get_last_seen_group_file_id(1) is None
+
+
+def test_no_lk_client_returns_zero_and_keeps_no_baseline(lk):
+    lk.api = None
+
+    assert asyncio.run(check_new_group_files_for_user(1)) == 0
+    assert db.get_last_seen_group_file_id(1) is None
+
+
+# --- фоновый цикл ----------------------------------------------------------------
+
+def test_poll_loop_checks_group_files_in_own_try(monkeypatch, reset_registries):
+    """Сбой опроса сообщений не отменяет опрос «Файлов группы» того же пользователя."""
+    calls = []
+
+    async def failing_messages_check(user_id):
+        calls.append(("messages", user_id))
+        raise RuntimeError("ЛК упал")
+
+    async def group_files_check(user_id):
+        calls.append(("files", user_id))
+        return 0
+
+    class _Stop(Exception):
+        pass
+
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) > 1:  # первая пауза — интервал опроса, вторая — после пользователя
+            raise _Stop
+
+    monkeypatch.setattr(messages_service, "check_new_messages_for_user", failing_messages_check)
+    monkeypatch.setattr(messages_service, "check_new_group_files_for_user", group_files_check)
+    monkeypatch.setattr(messages_service, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    lk_client.apis[1] = object()
+
+    with pytest.raises(_Stop):
+        asyncio.run(messages_service.message_poll_loop())
+
+    assert calls == [("messages", 1), ("files", 1)]

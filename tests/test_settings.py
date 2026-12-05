@@ -120,3 +120,40 @@ def test_notify_toggles_are_independent(temp_db):
     db.set_notify_schedule_enabled(14, False)
     assert db.get_notify_schedule_enabled(14) is False
     assert db.get_notify_messages_enabled(14) is True
+
+
+# --- last_seen_group_file_id («Файлы группы») ---------------------------------
+
+def test_last_seen_group_file_id_none_until_first_poll(temp_db):
+    _register(temp_db, 15)
+    assert db.get_last_seen_group_file_id(15) is None
+    assert db.get_last_seen_group_file_id(999) is None
+
+
+def test_set_last_seen_group_file_id_roundtrip_as_int(temp_db):
+    _register(temp_db, 16)
+    db.set_last_seen_group_file_id(16, 5000203)
+    assert db.get_last_seen_group_file_id(16) == 5000203
+
+
+def test_migration_adds_last_seen_group_file_id_to_old_db(tmp_path, monkeypatch):
+    """Прод-БД создана до колонки — её добавляет миграция при импорте db,
+    как last_seen_message_id. Иначе бот упал бы на первом же опросе."""
+    import importlib
+    import sqlite3
+
+    old = sqlite3.connect(tmp_path / "users.db")
+    old.execute("CREATE TABLE users (user_id INTEGER PRIMARY KEY, email TEXT NOT NULL, password TEXT NOT NULL)")
+    old.commit()
+    old.close()
+    monkeypatch.chdir(tmp_path)
+    original_conn, original_cursor = db.conn, db.cursor
+    try:
+        importlib.reload(db)
+        columns = {row[1]: row[2] for row in db.conn.execute("PRAGMA table_info(users)")}
+    finally:
+        db.conn.close()
+        db.conn, db.cursor = original_conn, original_cursor
+
+    assert columns["last_seen_group_file_id"] == "INTEGER"
+    assert "last_seen_message_id" in columns
