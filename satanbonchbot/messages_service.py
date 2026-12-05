@@ -34,7 +34,7 @@ from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import BufferedInputFile, InlineKeyboardMarkup, InlineKeyboardButton
 
 from satanbonchbot.botcore import  bot
-from satanbonchbot.config import  LK_MESSAGE_POLL_MIN
+from satanbonchbot.config import  LK_FILES_BACKFILL_USERS, LK_MESSAGE_POLL_MIN
 from satanbonchbot import db
 from satanbonchbot import lk_client
 from satanbonchbot import lk_messages
@@ -250,6 +250,9 @@ SEND_PAUSE_SEC = 1
 # Новых записей «Файлов группы» за опрос; остальные — строкой «…и ещё N в ЛК».
 GROUP_FILES_PER_POLL = 10
 GROUP_FILE_TEXT_MAX = 600
+# Потолок страниц при разовой выгрузке архива — на случай, если пейджер ЛК
+# всегда показывает «Следующую».
+GROUP_FILES_MAX_PAGES = 30
 # Вложения новых писем — только за последние 3 дня и не больше 10 файлов за
 # опрос: у тех, чья сессия неделями была мертва, «новыми» разом становятся
 # давно пришедшие письма.
@@ -353,6 +356,23 @@ async def load_group_files_page(user_id: int, page: int = 1):
     return parsers.parse_group_files(page_html), parsers.parse_total_group_files_pages(page_html)
 
 
+async def _load_all_group_files(user_id: int):
+    """Записи «Файлов группы» со всех страниц; None — клиента ЛК нет или страница пуста."""
+    items, page, total_pages = {}, 1, 1
+    while page <= min(total_pages, GROUP_FILES_MAX_PAGES):
+        loaded = await load_group_files_page(user_id, page)
+        if not loaded or not loaded[0]:
+            return None
+        # По id: пока листаем, новая запись может сдвинуть страницы на одну.
+        items.update((item['id'], item) for item in loaded[0])
+        total_pages = max(total_pages, loaded[1])
+        page += 1
+    if total_pages > GROUP_FILES_MAX_PAGES:
+        logging.warning("«Файлы группы» %s: страниц %s, выгружены первые %s",
+                        user_id, total_pages, GROUP_FILES_MAX_PAGES)
+    return list(items.values())
+
+
 async def check_new_group_files_for_user(user_id: int) -> int:
     """
     Опрашивает 1-ю страницу «Файлов группы» ЛК и присылает новые записи:
@@ -362,32 +382,42 @@ async def check_new_group_files_for_user(user_id: int) -> int:
     Дальше — записи с id больше запомненного (id в ЛК только растут), старые
     первыми, не больше GROUP_FILES_PER_POLL; про остальные — строка «…и ещё
     N в ЛК». Под тем же тумблером, что и уведомления о сообщениях (B.1).
+
+    Пользователю из LK_FILES_BACKFILL_USERS первый опрос вместо этого
+    разово шлёт ВЕСЬ архив со всех страниц, без звука и без предела.
     """
     if not db.get_notify_messages_enabled(user_id):
         return 0
 
-    loaded = await load_group_files_page(user_id, 1)
-    items = loaded[0] if loaded else []
+    last_seen = db.get_last_seen_group_file_id(user_id)
+    backfill = last_seen is None and user_id in LK_FILES_BACKFILL_USERS
+    if backfill:
+        items = await _load_all_group_files(user_id)
+    else:
+        loaded = await load_group_files_page(user_id, 1)
+        items = loaded[0] if loaded else None
     if not items:
         return 0
 
     newest_id = max(item['id'] for item in items)
-    last_seen = db.get_last_seen_group_file_id(user_id)
-    if last_seen is None:
+    if last_seen is None and not backfill:
         db.set_last_seen_group_file_id(user_id, newest_id)
         return 0
 
-    new_items = sorted((item for item in items if item['id'] > last_seen), key=lambda item: item['id'])
+    new_items = sorted((item for item in items if item['id'] > (last_seen or 0)), key=lambda item: item['id'])
     if not new_items:
         return 0
-    for item in new_items[:GROUP_FILES_PER_POLL]:
-        await _send_group_file_item(user_id, item)
-    if len(new_items) > GROUP_FILES_PER_POLL:
-        await _send(bot.send_message, user_id, f"…и ещё {len(new_items) - GROUP_FILES_PER_POLL} в ЛК")
+    limit = len(new_items) if backfill else GROUP_FILES_PER_POLL
+    for item in new_items[:limit]:
+        await _send_group_file_item(user_id, item, silent=backfill)
+    if len(new_items) > limit:
+        await _send(bot.send_message, user_id, f"…и ещё {len(new_items) - limit} в ЛК")
     # Запоминаем после отправки: прерванная рассылка (перезапуск бота)
     # повторится целиком, а не потеряет файлы.
     db.set_last_seen_group_file_id(user_id, newest_id)
-    return min(len(new_items), GROUP_FILES_PER_POLL)
+    if backfill:
+        logging.info("Архив «Файлов группы» выгружен пользователю %s: %s записей", user_id, len(new_items))
+    return min(len(new_items), limit)
 
 
 async def message_poll_loop() -> None:

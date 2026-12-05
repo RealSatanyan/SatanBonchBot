@@ -157,3 +157,8 @@ def _parse_admin_ids(raw: Optional[str]) -> list:
 
 
 ADMIN_IDS = _parse_admin_ids(os.getenv("ADMIN_IDS"))
+
+# Telegram id через запятую: первый опрос «Файлов группы» такого пользователя
+# разово и без звука присылает ВЕСЬ архив со всех страниц, а не только
+# запоминает точку отсчёта. Пусто — выключено.
+LK_FILES_BACKFILL_USERS = set(_parse_admin_ids(os.getenv("LK_FILES_BACKFILL_USERS")))

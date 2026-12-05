@@ -71,3 +71,21 @@ def test_lk_throttle_settings_read_after_load_dotenv(monkeypatch):
     finally:
         os.environ.pop("LK_CONCURRENCY", None)
         importlib.reload(config)
+
+
+# --- LK_FILES_BACKFILL_USERS ------------------------------------------------
+
+def test_lk_files_backfill_users_parsed_from_env(monkeypatch):
+    """Список Telegram id через запятую; пусто — выгрузка архива выключена."""
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **kw: None)
+    try:
+        monkeypatch.setenv("LK_FILES_BACKFILL_USERS", "111, 222,мусор")
+        importlib.reload(config)
+        assert config.LK_FILES_BACKFILL_USERS == {111, 222}
+
+        monkeypatch.setenv("LK_FILES_BACKFILL_USERS", "")
+        importlib.reload(config)
+        assert config.LK_FILES_BACKFILL_USERS == set()
+    finally:
+        monkeypatch.delenv("LK_FILES_BACKFILL_USERS", raising=False)
+        importlib.reload(config)

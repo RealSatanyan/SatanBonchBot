@@ -93,6 +93,7 @@ def lk(monkeypatch, temp_db):
     monkeypatch.setattr(messages_service, "bot", env.bot)
     monkeypatch.setattr(lk_messages, "get_message_api", fake_get_message_api)
     monkeypatch.setattr(messages_service, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    monkeypatch.setattr(messages_service, "LK_FILES_BACKFILL_USERS", set())
     return env
 
 
@@ -239,6 +240,76 @@ def test_second_retry_after_gives_up_on_that_document_only(lk, monkeypatch):
 
     assert calls == ["a.pdf", "a.pdf", "b.pdf"]  # один повтор, дальше — следующий файл
     assert [s.get("filename") for s in bot.sent] == [None, "b.pdf"]
+
+
+# --- разовая выгрузка архива (LK_FILES_BACKFILL_USERS) ----------------------------
+
+def _three_pages():
+    """Архив на 3 страницы: 21 запись, id 40…20, новые сверху."""
+    return {
+        1: _page([_row(i) for i in range(40, 32, -1)], total_pages=3),
+        2: _page([_row(i) for i in range(32, 24, -1)], total_pages=3),
+        3: _page([_row(i) for i in range(24, 19, -1)], total_pages=3),
+    }
+
+
+def test_backfill_for_listed_user_sends_all_pages_silently_then_stores_max(lk, monkeypatch):
+    monkeypatch.setattr(messages_service, "LK_FILES_BACKFILL_USERS", {1})
+    lk.api = _FakeApi(_three_pages())
+
+    assert asyncio.run(check_new_group_files_for_user(1)) == 21
+
+    assert lk.api.requested_pages == [1, 2, 3]
+    # Все записи, без предела в 10 и без «…и ещё», старые первыми.
+    assert lk.api.downloaded == [_url(i) for i in range(20, 41)]
+    assert not any(t.startswith("…и ещё") for t in _texts(lk.bot.sent))
+    assert len(lk.bot.sent) == 42  # 21 сообщение + 21 документ
+    assert all(s["disable_notification"] is True for s in lk.bot.sent)
+    assert db.get_last_seen_group_file_id(1) == 40
+
+
+def test_backfill_is_one_time(lk, monkeypatch):
+    monkeypatch.setattr(messages_service, "LK_FILES_BACKFILL_USERS", {1})
+    lk.api = _FakeApi(_three_pages())
+    asyncio.run(check_new_group_files_for_user(1))
+    lk.bot.sent.clear()
+    lk.api.requested_pages.clear()
+
+    assert asyncio.run(check_new_group_files_for_user(1)) == 0
+
+    assert lk.bot.sent == []
+    assert lk.api.requested_pages == [1]  # дальше — обычный опрос первой страницы
+
+
+def test_unlisted_user_gets_silent_first_run(lk, monkeypatch):
+    monkeypatch.setattr(messages_service, "LK_FILES_BACKFILL_USERS", {2})
+    lk.api = _FakeApi(_three_pages())
+
+    assert asyncio.run(check_new_group_files_for_user(1)) == 0
+
+    assert lk.bot.sent == []
+    assert lk.api.requested_pages == [1]
+    assert db.get_last_seen_group_file_id(1) == 40
+
+
+def test_backfill_page_failure_sends_nothing_and_retries_next_poll(lk, monkeypatch):
+    """Страница архива не загрузилась — ничего не шлём и точку отсчёта не
+    ставим: иначе записи с этой страницы пропали бы навсегда."""
+
+    class _BrokenPageApi(_FakeApi):
+        async def get_group_files_page(self, page=1):
+            if page == 2:
+                raise lk_client.LKUnavailable("ЛК ответил 502")
+            return await super().get_group_files_page(page)
+
+    monkeypatch.setattr(messages_service, "LK_FILES_BACKFILL_USERS", {1})
+    lk.api = _BrokenPageApi(_three_pages())
+
+    with pytest.raises(lk_client.LKUnavailable):
+        asyncio.run(check_new_group_files_for_user(1))
+
+    assert lk.bot.sent == []
+    assert db.get_last_seen_group_file_id(1) is None
 
 
 # --- тумблер и отсутствие клиента ------------------------------------------------
