@@ -138,6 +138,36 @@ def test_login_fails_on_network_error(monkeypatch):
     assert _run_login(_BrokenSession, monkeypatch) is False
 
 
+class _AuthTimeoutSession(_FakeLoginSession):
+    def post(self, url, **kwargs):
+        raise asyncio.TimeoutError()
+
+
+class _ProxyDownSession(_FakeLoginSession):
+    def get(self, url, **kwargs):
+        raise aiohttp.ClientConnectionError("прокси не ответил")
+
+
+@pytest.mark.parametrize("session_cls, refused", [
+    (type("_RejectSession", (_FakeLoginSession,), {"auth_text": "0"}), True),
+    (type("_ForbiddenSession", (_FakeLoginSession,), {"get_status": 403}), False),
+    (type("_AuthBadGatewaySession", (_FakeLoginSession,), {"post_status": 502}), False),
+    (_AuthTimeoutSession, False),
+    (_ProxyDownSession, False),
+], ids=["wrong_password", "http_403", "auth_502", "timeout", "proxy_down"])
+def test_login_failure_tells_refused_password_from_outage(monkeypatch, session_cls, refused):
+    """По login_refused relogin выбирает паузу: 6 ч — только если ЛК отверг
+    пароль (AUTH ответил не «1»), таймаут, HTTP >= 400, сбой прокси — 5 минут."""
+    monkeypatch.setattr(lk_client, "_LK_RETRY_BACKOFF_SEC", 0)
+    _patch_session(monkeypatch, session_cls)
+
+    async def scenario():
+        api = lk_client.DebuggableBonchAPI()
+        return await api.login("user@sut.ru", "secret"), api.login_refused
+
+    assert asyncio.run(scenario()) == (False, refused)
+
+
 # --- login: в логах user_id, не email; ожидаемый сбой — без трассировки -------
 
 def _login_logs(session_cls, monkeypatch, caplog):

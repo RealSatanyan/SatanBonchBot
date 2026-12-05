@@ -16,9 +16,11 @@ from satanbonchbot.lesson_controller import LessonController
 class _FakeApi:
     """Фейк DebuggableBonchAPI с настраиваемым результатом login()."""
 
-    def __init__(self, cookies=None, login_result=True):
+    def __init__(self, cookies=None, login_result=True, login_refused=False):
         self.cookies = cookies
         self.login_result = login_result
+        # Как у DebuggableBonchAPI.login(): True — ЛК отверг пароль, False — сбой сети/HTTP.
+        self.login_refused = login_refused
         self.login_calls = []
 
     async def login(self, email, password):
@@ -67,37 +69,56 @@ def test_get_message_api_returns_none_when_reauth_login_fails(monkeypatch, temp_
 
 # --- relogin: повторный вход при мёртвой сессии ------------------------------
 
-def _patch_relogin(monkeypatch, login_result):
+def _patch_relogin(monkeypatch, login_result, login_refused=False):
     """relogin строит НОВЫЙ клиент через lk_client.DebuggableBonchAPI — подменяем
-    фабрикой фейков, бэкофф изолируем. Возвращает список созданных клиентов."""
+    фабрикой фейков, паузу изолируем. Возвращает список созданных клиентов."""
     created = []
 
     def _new_api():
-        api = _FakeApi(login_result=login_result)
+        api = _FakeApi(login_result=login_result, login_refused=login_refused)
         created.append(api)
         return api
 
     monkeypatch.setattr(lk_client, "DebuggableBonchAPI", _new_api)
     monkeypatch.setattr(lesson_controller, "decrypt_password", lambda p: "plain-pw")
-    monkeypatch.setattr(lesson_controller, "_relogin_failed_at", {})
+    monkeypatch.setattr(lesson_controller, "_relogin_paused_until", {})
     return created
 
 
-def test_relogin_failure_blocks_for_six_hours_then_retries(monkeypatch, temp_db, reset_registries):
-    """login() отдаёт False и на неверный пароль, и на сбой сети — поэтому после
-    неудачи не удаляем пользователя, а 6 часов не пытаемся (антибот ЛК), потом снова."""
+def test_relogin_refused_password_blocks_for_six_hours_then_retries(monkeypatch, temp_db, reset_registries,
+                                                                     relogin_clock):
+    """ЛК отверг пароль (сменился) — пользователя не удаляем, а 6 часов не
+    пытаемся (антибот ЛК), потом снова."""
     _add_user()
-    created = _patch_relogin(monkeypatch, login_result=False)
+    created = _patch_relogin(monkeypatch, login_result=False, login_refused=True)
 
     assert asyncio.run(lk_messages.relogin(1)) is None
-    assert asyncio.run(lk_messages.relogin(1)) is None  # бэкофф: даже не логинимся
+    relogin_clock[0] += 6 * 3600 - 1
+    assert asyncio.run(lk_messages.relogin(1)) is None  # пауза: даже не логинимся
     assert len(created) == 1
 
-    assert lk_messages.RELOGIN_BACKOFF_SEC == 6 * 3600
-    lesson_controller._relogin_failed_at[1] -= lk_messages.RELOGIN_BACKOFF_SEC  # прошло 6 ч
+    relogin_clock[0] += 1  # прошло 6 ч
     assert asyncio.run(lk_messages.relogin(1)) is None
     assert len(created) == 2
     assert created[1].login_calls == [("user@sut.ru", "plain-pw")]
+
+
+def test_relogin_after_network_failure_retries_in_five_minutes(monkeypatch, temp_db, reset_registries,
+                                                               relogin_clock):
+    """Таймаут, HTTP >= 400 или сбой прокси при входе — не повод ждать 6 ч:
+    сбой ночного опроса писем в 04:00 держал вход автоотметки до 10:00.
+    Сбой — пауза 5 минут."""
+    _add_user()
+    created = _patch_relogin(monkeypatch, login_result=False, login_refused=False)
+
+    assert asyncio.run(lk_messages.relogin(1)) is None
+    relogin_clock[0] += 5 * 60 - 1
+    assert asyncio.run(lk_messages.relogin(1)) is None  # пауза: даже не логинимся
+    assert len(created) == 1
+
+    relogin_clock[0] += 1  # прошло 5 минут
+    assert asyncio.run(lk_messages.relogin(1)) is None
+    assert len(created) == 2
 
 
 def test_relogin_swaps_registry_and_controller_api(monkeypatch, temp_db, reset_registries):

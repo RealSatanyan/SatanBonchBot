@@ -85,8 +85,8 @@ def reset_rate_limit():
 @pytest.fixture
 def reset_registries():
     """
-    Изолирует реестры lk_client.apis и lesson_controller.controllers и бэкофф
-    повторного входа (lesson_controller._relogin_failed_at).
+    Изолирует реестры lk_client.apis и lesson_controller.controllers и паузу
+    повторного входа (lesson_controller._relogin_paused_until).
 
     perform_login / auto_login_user регистрируют в них API-инстансы и
     контроллеры; фикстура восстанавливает исходное содержимое после теста.
@@ -98,7 +98,7 @@ def reset_registries():
     controllers_backup = dict(lesson_controller.controllers)
     lk_client.apis.clear()
     lesson_controller.controllers.clear()
-    lesson_controller._relogin_failed_at.clear()
+    lesson_controller._relogin_paused_until.clear()
     try:
         yield
     finally:
@@ -106,7 +106,21 @@ def reset_registries():
         lk_client.apis.update(apis_backup)
         lesson_controller.controllers.clear()
         lesson_controller.controllers.update(controllers_backup)
-        lesson_controller._relogin_failed_at.clear()
+        lesson_controller._relogin_paused_until.clear()
+
+
+@pytest.fixture
+def relogin_clock(monkeypatch):
+    """
+    Часы паузы повторного входа (lesson_controller.time_module.monotonic):
+    тест двигает их сам — clock[0] += секунды.
+    """
+    from types import SimpleNamespace
+    from satanbonchbot import lesson_controller
+
+    clock = [1000.0]
+    monkeypatch.setattr(lesson_controller, "time_module", SimpleNamespace(monotonic=lambda: clock[0]))
+    return clock
 
 
 @pytest.fixture

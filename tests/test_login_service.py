@@ -7,6 +7,8 @@ lesson_controller.controllers изолируются фикстурой reset_re
 import asyncio
 import logging
 
+import pytest
+
 from satanbonchbot import lk_client
 from satanbonchbot import lesson_controller
 from satanbonchbot.login_service import  parse_login_credentials, perform_login, auto_login_user, detect_user_group
@@ -17,6 +19,7 @@ class _FakeAPI:
     """Фейк DebuggableBonchAPI: .login не ходит в сеть, возвращает login_result."""
 
     login_result = True
+    login_refused = False  # как у DebuggableBonchAPI: True — ЛК отверг пароль
 
     def __init__(self, *args, **kwargs):
         self.login_calls = []
@@ -91,6 +94,28 @@ def test_perform_login_hands_new_client_to_running_autoclick_loop(monkeypatch, t
 
     assert lesson_controller.controllers[555] is running
     assert running.api is lk_client.apis[555]
+
+
+@pytest.mark.parametrize("login", [
+    lambda: perform_login(559, "user@sut.ru", "secret"),
+    lambda: auto_login_user(559),
+], ids=["slash_login", "auto_login"])
+def test_successful_login_lifts_relogin_pause(monkeypatch, temp_db, reset_registries, login):
+    """Повторный вход не удался в 10:00 (пауза до 16:00), в 10:30 /login прошёл,
+    в 13:00 сессия умерла — relogin должен войти сразу, а не молчать до 16:00."""
+    api_cls = _patch_api(monkeypatch, login_result=False)
+    api_cls.login_refused = True
+    temp_db.execute(
+        "INSERT INTO users (user_id, email, password) VALUES (?, ?, ?)",
+        (559, "user@sut.ru", encrypt_password("secret")),
+    )
+    temp_db.commit()
+    assert asyncio.run(lesson_controller.relogin(559)) is None  # 10:00 — пауза 6 ч
+
+    api_cls.login_result = True
+    assert asyncio.run(login()) is True  # 10:30
+
+    assert asyncio.run(lesson_controller.relogin(559)) is not None  # 13:00 — входит сразу
 
 
 def test_perform_login_stores_password_encrypted(monkeypatch, temp_db, reset_registries):

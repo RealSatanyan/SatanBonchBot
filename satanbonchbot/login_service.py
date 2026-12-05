@@ -128,6 +128,7 @@ async def auto_login_user(user_id):
         api.user_id = user_id  # в логах login() — user_id, не email
         lk_client.apis[user_id] = api
         if await api.login(email, password):
+            lesson_controller._relogin_paused_until.pop(user_id, None)  # см. perform_login
             lesson_controller.controllers[user_id] = LessonController(api, bot, user_id)  # Передаем bot и user_id
 
             # Определяем группу (C.0) и уточняем FIRST_DAY (см. _detect_first_day)
@@ -175,6 +176,9 @@ async def perform_login(user_id: int, email: str, password: str) -> bool:
         if not ok:
             return False
         lk_client.apis[user_id] = api
+        # Пароль снова в порядке — пауза после прошлой неудачи (relogin) снята:
+        # иначе сессия, умершая после /login, ждала бы её конца без входа.
+        lesson_controller._relogin_paused_until.pop(user_id, None)
         controller = lesson_controller.controllers.get(user_id)
         if controller is None:
             lesson_controller.controllers[user_id] = LessonController(api, bot, user_id)

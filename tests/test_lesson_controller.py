@@ -24,6 +24,7 @@ class _FakeApi:
     # экземпляр через lk_client.DebuggableBonchAPI() без аргументов, поэтому
     # неуспешный логин имитируется подклассом с login_result = False.
     login_result = True
+    login_refused = False  # как у DebuggableBonchAPI: True — ЛК отверг пароль
 
     def __init__(self, click_result=0, upcoming_details=None, raw_timetable="",
                  current_details=None, last_known=None):
@@ -508,7 +509,7 @@ def test_reauthenticate_twice_within_backoff_logs_in_once(monkeypatch, temp_db, 
     """Неверный или сменившийся пароль: переавторизация не входит в ЛК чаще
     раза в RELOGIN_BACKOFF_SEC — та же пауза, что у повторного входа писем."""
     _add_user_with_messages_off()
-    failing = type("_FailingLoginApi", (_FakeApi,), {"login_result": False})
+    failing = type("_RefusedLoginApi", (_FakeApi,), {"login_result": False, "login_refused": True})
     issued = _new_clients(monkeypatch, failing(), failing())
     c = _controller(api=_FakeApi(), bot=_FakeBot())
 
@@ -549,7 +550,7 @@ def test_failed_relogin_keeps_loop_alive_warns_once_logs_in_once(monkeypatch, te
     _notify(monkeypatch, enabled=False)
     _add_user_with_messages_off()
     dead = _FakeApi(current_details=lk_client.SessionExpired("Session expired - ERR_MSG from LK."))
-    failing = type("_FailingLoginApi", (_FakeApi,), {"login_result": False})
+    failing = type("_RefusedLoginApi", (_FakeApi,), {"login_result": False, "login_refused": True})
     issued = _new_clients(monkeypatch, failing(), failing(), failing())
     bot = _FakeBot()
     c = _controller(api=dead, bot=bot)

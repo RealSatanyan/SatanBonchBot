@@ -175,7 +175,7 @@ def test_expired_session_relogs_in_once_and_notifies_from_retry(monkeypatch, tem
     fake_bot = _FakeBot()
     monkeypatch.setattr(messages_service, "bot", fake_bot)
     monkeypatch.setattr(lesson_controller, "decrypt_password", lambda p: "plain-pw")
-    monkeypatch.setattr(lesson_controller, "_relogin_failed_at", {})
+    monkeypatch.setattr(lesson_controller, "_relogin_paused_until", {})
 
     class _DeadApi:
         cookies = "dead-cookie"  # куки есть — get_message_api им верит

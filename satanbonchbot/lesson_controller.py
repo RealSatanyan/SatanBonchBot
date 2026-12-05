@@ -3,8 +3,9 @@
 Извлечён из main.py без изменения поведения. Содержит:
 - `LessonController` — управляет фоновым циклом автоотметки и напоминаниями;
 - `controllers` — реестр контроллеров {user_id: LessonController};
-- `relogin` — повторный вход в ЛК при мёртвой сессии с бэкоффом 6 ч, общий
-  для цикла автоотметки и lk_messages.fresh_call (письма, файлы, расписание).
+- `relogin` — повторный вход в ЛК при мёртвой сессии с паузой после неудачи
+  (6 ч или 5 минут, `pause_relogin`), общий для цикла автоотметки и
+  lk_messages.fresh_call (письма, файлы, расписание).
 
 Направление зависимостей: lesson_controller -> lk_client / config / db /
 security (вниз по слоям). Разделяемое изменяемое состояние lk_client.apis
@@ -41,20 +42,34 @@ MOSCOW_TZ = pytz.timezone('Europe/Moscow')
 # прежде чем пользователя предупредят — один раз на пару (_note_gate_failure).
 LK_DOWN_ALERT_TICKS = 2
 
-# После неудачного повторного входа следующий — не раньше чем через 6 ч:
-# login() отдаёт False и на неверный пароль, и на сбой сети, поэтому это
-# пауза, а не удаление пользователя. {user_id: time_module.monotonic() неудачи}.
-# Бэкофф один на пользователя: кто бы ни заметил мёртвую сессию (цикл
-# автоотметки или fresh_call), с неверным паролем бот входит в ЛК не чаще
-# раза в 6 ч.
+# Пауза перед следующим автоматическим входом после неудачного (pause_relogin):
+# ЛК отверг пароль (неверный или сменился) — 6 ч, чтобы не стучаться в ЛК
+# заведомо плохим паролем (антибот); вход сорвался по таймауту, HTTP >= 400 или
+# из-за прокси — 5 минут: раньше и это давало 6 ч, и сбой ночного опроса писем
+# в 04:00 не пускал утреннюю автоотметку в ЛК до 10:00. Пауза одна на
+# пользователя, кто бы ни заметил мёртвую сессию (цикл автоотметки или
+# fresh_call); удачный вход (/login, автологин) её снимает.
+# {user_id: time_module.monotonic() конца паузы}.
 RELOGIN_BACKOFF_SEC = 6 * 3600
-_relogin_failed_at: dict[int, float] = {}
+RELOGIN_RETRY_SEC = 5 * 60
+_relogin_paused_until: dict[int, float] = {}
 
 RELOGIN_FAILED_TEXT = (
     "⚠️ Сессия ЛК истекла, а войти заново не получилось — автоотметка сейчас не работает. "
-    "Бот сам попробует войти снова позже (не чаще раза в 6 ч). "
+    "Бот сам попробует войти снова позже. "
     "Если менял пароль от ЛК — выполни /login."
 )
+
+
+def pause_relogin(user_id: int, api) -> int:
+    """
+    Вход клиентом api не удался — пауза до следующего автоматического входа:
+    RELOGIN_BACKOFF_SEC, если ЛК отверг пароль (api.login_refused), иначе
+    RELOGIN_RETRY_SEC. Возвращает паузу в секундах.
+    """
+    pause = RELOGIN_BACKOFF_SEC if api.login_refused else RELOGIN_RETRY_SEC
+    _relogin_paused_until[user_id] = time_module.monotonic() + pause
+    return pause
 
 
 async def relogin(user_id: int) -> Optional[lk_client.DebuggableBonchAPI]:
@@ -62,14 +77,14 @@ async def relogin(user_id: int) -> Optional[lk_client.DebuggableBonchAPI]:
     Заново входит в ЛК НОВЫМ клиентом, когда сессия мертва (SessionExpired).
 
     Удачно — подменяет клиент в lk_client.apis и в контроллере автоотметки
-    (если он есть) и возвращает его. Неудачно — None и бэкофф
-    RELOGIN_BACKOFF_SEC; пока он идёт, сразу None, без запроса в ЛК.
+    (если он есть) и возвращает его. Неудачно — None и пауза (pause_relogin);
+    пока она идёт, сразу None, без запроса в ЛК.
 
     Живёт здесь, а не в lk_messages: его зовут и цикл автоотметки, и
     lk_messages.fresh_call, а lesson_controller домен сообщений не импортирует.
     """
-    failed_at = _relogin_failed_at.get(user_id)
-    if failed_at is not None and time_module.monotonic() - failed_at < RELOGIN_BACKOFF_SEC:
+    paused_until = _relogin_paused_until.get(user_id)
+    if paused_until is not None and time_module.monotonic() < paused_until:
         return None
     db.cursor.execute('SELECT email, password FROM users WHERE user_id = ?', (user_id,))
     result = db.cursor.fetchone()
@@ -79,9 +94,9 @@ async def relogin(user_id: int) -> Optional[lk_client.DebuggableBonchAPI]:
     api = lk_client.DebuggableBonchAPI()
     api.user_id = user_id  # в логах login() — user_id, не email
     if not await api.login(email, decrypt_password(password)):
-        _relogin_failed_at[user_id] = time_module.monotonic()
-        logging.warning("Повторный вход в ЛК для %s не удался — следующая попытка через %s ч",
-                        user_id, RELOGIN_BACKOFF_SEC // 3600)
+        pause = pause_relogin(user_id, api)
+        logging.warning("Повторный вход в ЛК для %s не удался — следующая попытка через %s мин",
+                        user_id, pause // 60)
         return None
     lk_client.apis[user_id] = api
     controller = controllers.get(user_id)
@@ -385,7 +400,7 @@ class LessonController:
                 if "Session expired" in str(e) or "login=no" in str(e):
                     # Мёртвая сессия (gate, напоминание или клик) — входим заново сами,
                     # у любого пользователя: уведомления о письмах тут ни при чём.
-                    # relogin логирует итог и держит бэкофф 6 ч. Не вышло — цикл НЕ
+                    # relogin логирует итог и держит паузу (6 ч или 5 минут). Не вышло — цикл НЕ
                     # останавливаем: раньше одна неудача (ЛК или прокси не ответил в
                     # момент входа) гасила автоотметку до ручного /login, и она молча
                     # стояла днями.
@@ -451,8 +466,8 @@ class LessonController:
     async def reauthenticate(self):
         """
         Переавторизует пользователя при истечении сессии — через relogin: новый
-        клиент и бэкофф 6 ч после неудачи, общий с fresh_call. Не вышло (нет
-        данных, login() отказал, бэкофф ещё идёт) — ValueError.
+        клиент и пауза после неудачи, общая с fresh_call. Не вышло (нет
+        данных, login() отказал, пауза ещё идёт) — ValueError.
 
         Новый клиент кладётся в реестр только после удачного входа: раньше
         неавторизованный клиент оставался в lk_client.apis, и get_message_api

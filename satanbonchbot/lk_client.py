@@ -213,6 +213,10 @@ class DebuggableBonchAPI(BonchAPI):
         # Чей это клиент — для логов login(): email и пароль в лог не пишем.
         # Выставляют те, кто создаёт клиент для пользователя (вход, повторный вход).
         self.user_id = None
+        # Чем кончился последний login(): True — ЛК отверг пароль (AUTH ответил не
+        # «1»), False — вошли или вход сорвался (таймаут, HTTP >= 400, прокси).
+        # По нему lesson_controller.pause_relogin выбирает паузу: 6 ч или 5 минут.
+        self.login_refused = False
         # Оставляем атрибут для обратной совместимости (используется в других местах кода),
         # но наполняем его из cookie_jar после логина.
         self.cookies = None
@@ -264,6 +268,7 @@ class DebuggableBonchAPI(BonchAPI):
             "Referer": CABINET,
         }
 
+        self.login_refused = False
         try:
             timeout_cfg = aiohttp.ClientTimeout(total=40)
             async with get_lk_semaphore():
@@ -324,6 +329,7 @@ class DebuggableBonchAPI(BonchAPI):
                     # сессия рабочая (см. lk_messages.get_message_api).
                     logging.warning("Вход в ЛК (user_id=%s) отклонён: ответ сервера %r",
                                     self.user_id, text_clean)
+                    self.login_refused = True
                     return False
         except Exception as e:
             log_lk_failure("Вход в ЛК (user_id=%s) не удался", self.user_id, error=e)
